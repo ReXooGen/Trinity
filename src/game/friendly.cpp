@@ -388,56 +388,19 @@ namespace trinity::game
             }
             else
             {
-                // 2.04.08 body-entry patch, done in ONE pass: cave holds
-                // [stub][mini-trampoline]; the stub's tail jmp targets the mini,
-                // the mini holds the relocated entry bytes + jmp body+5.
-                // Pre-check the entry shape BEFORE patching anything: the
-                // relocation is only valid for `mov [rsp+8],rbx` (rsp-relative,
-                // rip-free). Any other shape falls back to the poll path.
-                const uintptr_t body = mem::FindPattern(kSig_FriendlyApply3460);
-                constexpr uint8_t kExpect[5] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
-                uint8_t head[5] = {};
-                if (!body ||
-                    !mem::ReadBytes(body, head, 5) ||
-                    std::memcmp(head, kExpect, 5) != 0)
-                {
-                    LOG_WARN("friendly: trust apply thunk absent and body entry shape moved (got %02X %02X %02X %02X %02X) - popup stays at the base amount.",
-                             head[0], head[1], head[2], head[3], head[4]);
-                }
-                else if (InstallApplyCave(body, 0))
-                {
-                    // The E9 we wrote points at the cave; recover its address.
-                    const int32_t back = *reinterpret_cast<const int32_t*>(body + 1);
-                    uint8_t* cave = reinterpret_cast<uint8_t*>(body + 5 + back);
-                    // Mini-trampoline right after the 64-byte stub (the alloc is
-                    // page-granular, so 16 more bytes are inside the region).
-                    uint8_t* mini = cave + 64;
-                    std::memcpy(mini, head, 5);
-                    const int64_t back2 = static_cast<int64_t>(body + 5) -
-                                          static_cast<int64_t>(reinterpret_cast<uintptr_t>(mini + 5));
-                    if (back2 < INT32_MIN || back2 > INT32_MAX)
-                    {
-                        LOG_ERR("friendly: mini-trampoline out of jmp range - restoring entry.");
-                        std::memcpy(reinterpret_cast<void*>(body), head, 5);
-                        VirtualFree(cave, 0, MEM_RELEASE);
-                    }
-                    else
-                    {
-                        uint8_t jb[5] = { 0xE9, 0, 0, 0, 0 };
-                        const int32_t r = static_cast<int32_t>(back2);
-                        std::memcpy(jb + 1, &r, 4);
-                        std::memcpy(mini + 5, jb, 5);
-                        // Point the stub's tail jmp at the mini-trampoline
-                        // (movabs rax,<imm64> lives at stub offset 0x2F).
-                        const uint64_t t = reinterpret_cast<uint64_t>(mini);
-                        std::memcpy(cave + 0x2F, &t, 8);
-                        FlushInstructionCache(GetCurrentProcess(), cave, 96);
-                        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(body), 5);
-                        g_applyTrampoline = mini;
-                        LOG_OK("friendly: apply body entry patched - trampoline %p holds the relocated prologue.",
-                               reinterpret_cast<void*>(mini));
-                    }
-                }
+                // 2.04.08: the jmp THUNK is gone (0 hits) and the apply body
+                // (kSig_FriendlyApply3460, unique) has no static callers - a
+                // body-ENTRY cave was built and live-tested on Nov 12 2026 and
+                // it CRASHED ON MAIN-MENU ENTRY at CrimsonDesert.exe+0x18E5CF2
+                // (read of -0x50; RDI=-0x493E0, R13=0 - the same register set
+                // as the reverted 3460 realm-processor detour). Root cause:
+                // the body is also reached from the world-load ledger build
+                // with a NON-CALL entry path (dispatch tail-jump), where the
+                // mini-trampoline's return-less flow no longer holds. Entry
+                // patching is therefore BANNED on this family; the 120 ms poll
+                // stays the scaler and the popup shows the base amount until a
+                // CALL-site anchor is found. Do not re-add without one.
+                LOG_WARN("friendly: trust apply thunk absent on this TU - component poll scales the ledger; popup shows the base amount.");
             }
         }
 
