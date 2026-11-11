@@ -3921,7 +3921,7 @@ namespace trinity::game
                     continue;
                 if (Write16(def + kOff_InvDef_MaxSlots, finalM))
                     any = true;
-                // The storage UI renders "used / _defaultSlotCount" (+0x10), not
+                // The storage UI renders "used / _defaultSlotCount" (+0x48), not
                 // /_maxSlotCount. Live-confirmed on TU 2.04.02: every table max
                 // and bucket cap showed 700 while the game still displayed
                 // 156/240. Raise the default column too, so the denominator the

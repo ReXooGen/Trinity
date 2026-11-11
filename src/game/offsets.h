@@ -1223,8 +1223,16 @@ namespace trinity::game
     // Inventory" and a "focus WareHouse" pane). A flat list has to qualify the
     // repeats itself - see the storage naming in inventory.cpp.
     inline constexpr uintptr_t kOff_InvDef_Name     = 0x68; // _InventoryNameUIText (loc-string)
-    inline constexpr uintptr_t kOff_InvDef_DefSlots = 0x10; // u16 _defaultSlotCount
-    inline constexpr uintptr_t kOff_InvDef_MaxSlots = 0x14; // u16 _maxSlotCount
+    // +0x48/+0x4A, NOT +0x10/+0x14. Triple-sourced: TU204_LAYOUT.json
+    // (inventory_def, 21/21 rows on PE 3446), the engine's own expansion
+    // setter (reads row+0x48 to build bucket[0x14], unchanged through 2.04+),
+    // and the pre-2.04 layout where Slot Size worked. The 0x10/0x14 values
+    // from the TU 2.04.02 PR were a bad re-derivation that left the game's
+    // own "used / default" footer (e.g. 158 / 50) frozen while every mod-side
+    // read showed 700 - root-caused 2026-11-12 off the live Trinity.log
+    // ("slot table: 15/24 row(s) set to def=700" with no UI change).
+    inline constexpr uintptr_t kOff_InvDef_DefSlots = 0x48; // u16 _defaultSlotCount
+    inline constexpr uintptr_t kOff_InvDef_MaxSlots = 0x4A; // u16 _maxSlotCount
     // _InventoryNameUIText is built by the SAME builder as ItemInfo._itemName
     // (IDB sub_FF6460), so the localised-name walk below reads it verbatim.
 
