@@ -58,12 +58,14 @@ namespace trinity::core
 
             // TU 2.00.00+: the PE revision moves per title update
             // (1.0.0.2474 = TU 1.18.02, 1.0.0.2625 = TU 2.00.00, 1.0.0.2658 = TU 2.00.01, 1.0.0.2692 = TU 2.00.02, 1.0.0.2760 = TU 2.01.00, 1.0.0.2944 = TU 2.03.00,
-            //  1.0.0.3446 = TU 2.04.02, 1.0.0.3460+ = TU 2.04.03+ (displayed as the current 2.04.04)).
+            //  1.0.0.3446 = TU 2.04.02, 1.0.0.3460+ = TU 2.04.03..2.04.08 (PE
+            //  revision has stayed 3576 across 2.04.05-2.04.08 small updates -
+            //  Nov 6 2026 patch notes named 2.04.08 with no engine bump).
             if (g_versionInfo.revision >= 3460)
             {
                 g_versionInfo.tu = GameTU::TU_1_18_01_Plus; // modern layout family
                 snprintf(g_versionInfo.displayStr, sizeof(g_versionInfo.displayStr),
-                         "Crimson Desert TU 2.04.04 (Active)");
+                         "Crimson Desert TU 2.04.08 (Active)");
             }
             else if (g_versionInfo.revision >= 3400)
             {
