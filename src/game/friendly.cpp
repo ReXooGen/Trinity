@@ -272,6 +272,110 @@ namespace trinity::game
         // 0c. TU 2.04.03+ (3460/3462): trust APPLY hook via a 5-byte jmp cave.
         //     MinHook is deliberately NOT used: its detour costs a return address,
         //     which shifts the frame the apply body reads its 5th argument from.
+        //
+        //     Two patch sites, tried in order:
+        //     1. kSig_FriendlyApplyThunk3460 - a jmp THUNK whose 5 bytes sit at
+        //        the call site (2.04.03-2.04.04). Trampoline = the jmp target.
+        //     2. 2.04.08+: the thunk is gone (0 hits) and the apply body has NO
+        //        static callers - every call site reaches it through a runtime
+        //        dispatch (site B). The body entry itself is the choke point.
+        //        Patch the body's FIRST 5 bytes; on this build they are
+        //        `mov [rsp+8],rbx` - an rsp-relative store, safe to relocate
+        //        because the stub enters with the caller's rsp and touches it
+        //        only after the relocated instruction would have run. Entry
+        //        == first instruction, so the trampoline (relocated 5 bytes +
+        //        jmp entry+5) preserves the frame contract exactly.
+        auto InstallApplyCave = [&](uintptr_t applyAddr, uintptr_t tramp)
+        {
+            // Stub: save volatile args, call ScaleTrustDelta, put the result in
+            // r8, restore, tail-jump. rsp is untouched at entry and exit.
+            // NOTE: r8 is deliberately NOT saved/restored - it carries the
+            // scaled delta on the way out. Saving it would clobber the result.
+            uint8_t stub[64] = {
+                0x51, 0x52,                                     // push rcx, rdx
+                0x41, 0x51, 0x41, 0x52, 0x41, 0x53,             // push r9,r10,r11
+                0x48, 0x83, 0xEC, 0x28,                         // sub rsp,28h
+                0x0F, 0xB7, 0xCA,                               // movzx ecx, dx
+                0x4C, 0x89, 0xC2,                               // mov rdx, r8
+                0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<fn>
+                0xFF, 0xD0,                                     // call rax
+                0x49, 0x89, 0xC0,                               // mov r8, rax   (result)
+                0x48, 0x83, 0xC4, 0x28,                         // add rsp,28h
+                0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59,             // pop r11,r10,r9
+                0x5A, 0x59,                                     // pop rdx, rcx
+                0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<tramp>
+                0xFF, 0xE0                                      // jmp rax
+            };
+            const uint64_t fnAddr = reinterpret_cast<uint64_t>(&ScaleTrustDelta);
+            const uint64_t jmpAddr = static_cast<uint64_t>(tramp);
+            std::memcpy(stub + 0x14, &fnAddr, 8);
+            std::memcpy(stub + 0x2F, &jmpAddr, 8);
+
+            // The 5-byte jmp back to the patch site is a rel32, so the cave must
+            // sit within +-2 GB of the game image. A plain VirtualAlloc(nullptr)
+            // returns a high address outside that range. Walk a hint downward
+            // from the top of the image until an allocation lands close enough.
+            void* cave = nullptr;
+            {
+                const uintptr_t hintBase = applyAddr & ~uintptr_t(0xFFFF);
+                for (int64_t delta = 0x1000000; delta <= 0x78000000; delta += 0x1000000)
+                {
+                    for (int64_t sign : { -1, 1 })
+                    {
+                        const uintptr_t hint = hintBase + sign * delta;
+                        cave = VirtualAlloc(reinterpret_cast<void*>(hint), sizeof(stub),
+                                            MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                        if (cave)
+                        {
+                            const int64_t d = static_cast<int64_t>(
+                                reinterpret_cast<uintptr_t>(cave)) - static_cast<int64_t>(applyAddr);
+                            if (d >= INT32_MIN && d <= INT32_MAX)
+                                break;
+                            VirtualFree(cave, 0, MEM_RELEASE);
+                            cave = nullptr;
+                        }
+                    }
+                    if (cave) break;
+                }
+            }
+            DWORD oldProt = 0;
+            if (!cave)
+            {
+                LOG_ERR("friendly: could not allocate a trust apply cave within jmp range.");
+                return false;
+            }
+            if (!VirtualProtect(reinterpret_cast<void*>(applyAddr), 5,
+                                PAGE_EXECUTE_READWRITE, &oldProt))
+            {
+                VirtualFree(cave, 0, MEM_RELEASE);
+                LOG_ERR("friendly: trust apply site is not writable.");
+                return false;
+            }
+            std::memcpy(cave, stub, sizeof(stub));
+            FlushInstructionCache(GetCurrentProcess(), cave, sizeof(stub));
+
+            const int64_t rel = static_cast<int64_t>(reinterpret_cast<uintptr_t>(cave)) - static_cast<int64_t>(applyAddr + 5);
+            if (rel < INT32_MIN || rel > INT32_MAX)
+            {
+                VirtualProtect(reinterpret_cast<void*>(applyAddr), 5, oldProt, &oldProt);
+                VirtualFree(cave, 0, MEM_RELEASE);
+                LOG_ERR("friendly: trust apply cave landed out of jmp range.");
+                return false;
+            }
+            uint8_t patch[5] = { 0xE9, 0, 0, 0, 0 };
+            const int32_t r32 = static_cast<int32_t>(rel);
+            std::memcpy(patch + 1, &r32, 4);
+            std::memcpy(reinterpret_cast<void*>(applyAddr), patch, 5);
+            FlushInstructionCache(GetCurrentProcess(),
+                                  reinterpret_cast<void*>(applyAddr), 5);
+            VirtualProtect(reinterpret_cast<void*>(applyAddr), 5, oldProt, &oldProt);
+            g_applyTarget = reinterpret_cast<void*>(applyAddr);
+            LOG_OK("friendly: trust apply cave installed @ 0x%p (tramp 0x%p) - popup will scale.",
+                   reinterpret_cast<void*>(applyAddr), reinterpret_cast<void*>(tramp));
+            g_hooksInstalled = true;
+            return true;
+        };
+
         if (core::GetGameVersion().revision >= 3460)
         {
             const uintptr_t applyAddr = mem::FindPattern(kSig_FriendlyApplyThunk3460);
@@ -280,100 +384,60 @@ namespace trinity::game
                 const int32_t rel0 = *reinterpret_cast<const int32_t*>(applyAddr + 1);
                 const uintptr_t tramp = applyAddr + 5 + rel0;
                 g_applyTrampoline = reinterpret_cast<void*>(tramp);
-
-                // Stub: save volatile args, call ScaleTrustDelta, put the result in
-                // r8, restore, tail-jump. rsp is untouched at entry and exit.
-                // NOTE: r8 is deliberately NOT saved/restored - it carries the
-                // scaled delta on the way out. Saving it would clobber the result.
-                uint8_t stub[64] = {
-                    0x51, 0x52,                                     // push rcx, rdx
-                    0x41, 0x51, 0x41, 0x52, 0x41, 0x53,             // push r9,r10,r11
-                    0x48, 0x83, 0xEC, 0x28,                         // sub rsp,28h
-                    0x0F, 0xB7, 0xCA,                               // movzx ecx, dx
-                    0x4C, 0x89, 0xC2,                               // mov rdx, r8
-                    0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<fn>
-                    0xFF, 0xD0,                                     // call rax
-                    0x49, 0x89, 0xC0,                               // mov r8, rax   (result)
-                    0x48, 0x83, 0xC4, 0x28,                         // add rsp,28h
-                    0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59,             // pop r11,r10,r9
-                    0x5A, 0x59,                                     // pop rdx, rcx
-                    0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<tramp>
-                    0xFF, 0xE0                                      // jmp rax
-                };
-                const uint64_t fnAddr = reinterpret_cast<uint64_t>(&ScaleTrustDelta);
-                const uint64_t jmpAddr = static_cast<uint64_t>(tramp);
-                std::memcpy(stub + 0x14, &fnAddr, 8);
-                std::memcpy(stub + 0x2F, &jmpAddr, 8);
-
-                // The 5-byte jmp back to the thunk is a rel32, so the cave must
-                // sit within +-2 GB of the game image. A plain VirtualAlloc(nullptr)
-                // returns a high address outside that range. Walk a hint downward
-                // from the top of the image until an allocation lands close enough.
-                void* cave = nullptr;
-                {
-                    const uintptr_t hintBase = applyAddr & ~uintptr_t(0xFFFF);
-                    for (int64_t delta = 0x1000000; delta <= 0x78000000; delta += 0x1000000)
-                    {
-                        for (int64_t sign : { -1, 1 })
-                        {
-                            const uintptr_t hint = hintBase + sign * delta;
-                            cave = VirtualAlloc(reinterpret_cast<void*>(hint), sizeof(stub),
-                                                MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-                            if (cave)
-                            {
-                                const int64_t d = static_cast<int64_t>(
-                                    reinterpret_cast<uintptr_t>(cave)) - static_cast<int64_t>(applyAddr);
-                                if (d >= INT32_MIN && d <= INT32_MAX)
-                                    break;
-                                VirtualFree(cave, 0, MEM_RELEASE);
-                                cave = nullptr;
-                            }
-                        }
-                        if (cave) break;
-                    }
-                }
-                DWORD oldProt = 0;
-                if (!cave)
-                {
-                    LOG_ERR("friendly: could not allocate a trust apply cave within jmp range.");
-                }
-                else if (!VirtualProtect(reinterpret_cast<void*>(applyAddr), 5,
-                                         PAGE_EXECUTE_READWRITE, &oldProt))
-                {
-                    VirtualFree(cave, 0, MEM_RELEASE);
-                    LOG_ERR("friendly: trust apply thunk is not writable.");
-                }
-                else
-                {
-                    std::memcpy(cave, stub, sizeof(stub));
-                    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(stub));
-
-                    const int64_t rel = static_cast<int64_t>(reinterpret_cast<uintptr_t>(cave)) - static_cast<int64_t>(applyAddr + 5);
-                    if (rel < INT32_MIN || rel > INT32_MAX)
-                    {
-                        VirtualProtect(reinterpret_cast<void*>(applyAddr), 5, oldProt, &oldProt);
-                        VirtualFree(cave, 0, MEM_RELEASE);
-                        LOG_ERR("friendly: trust apply cave landed out of jmp range.");
-                    }
-                    else
-                    {
-                        uint8_t patch[5] = { 0xE9, 0, 0, 0, 0 };
-                        const int32_t r32 = static_cast<int32_t>(rel);
-                        std::memcpy(patch + 1, &r32, 4);
-                        std::memcpy(reinterpret_cast<void*>(applyAddr), patch, 5);
-                        FlushInstructionCache(GetCurrentProcess(),
-                                              reinterpret_cast<void*>(applyAddr), 5);
-                        VirtualProtect(reinterpret_cast<void*>(applyAddr), 5, oldProt, &oldProt);
-                        g_applyTarget = reinterpret_cast<void*>(applyAddr);
-                        LOG_OK("friendly: trust apply cave installed @ 0x%p (tramp 0x%p) - popup will scale.",
-                               reinterpret_cast<void*>(applyAddr), reinterpret_cast<void*>(tramp));
-                        g_hooksInstalled = true;
-                    }
-                }
+                InstallApplyCave(applyAddr, tramp);
             }
             else
             {
-                LOG_WARN("friendly: trust apply thunk not found/unique - popup stays at the base amount.");
+                // 2.04.08 body-entry patch, done in ONE pass: cave holds
+                // [stub][mini-trampoline]; the stub's tail jmp targets the mini,
+                // the mini holds the relocated entry bytes + jmp body+5.
+                // Pre-check the entry shape BEFORE patching anything: the
+                // relocation is only valid for `mov [rsp+8],rbx` (rsp-relative,
+                // rip-free). Any other shape falls back to the poll path.
+                const uintptr_t body = mem::FindPattern(kSig_FriendlyApply3460);
+                constexpr uint8_t kExpect[5] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
+                uint8_t head[5] = {};
+                if (!body ||
+                    !mem::ReadBytes(body, head, 5) ||
+                    std::memcmp(head, kExpect, 5) != 0)
+                {
+                    LOG_WARN("friendly: trust apply thunk absent and body entry shape moved (got %02X %02X %02X %02X %02X) - popup stays at the base amount.",
+                             head[0], head[1], head[2], head[3], head[4]);
+                }
+                else if (InstallApplyCave(body, 0))
+                {
+                    // The E9 we wrote points at the cave; recover its address.
+                    const int32_t back = *reinterpret_cast<const int32_t*>(body + 1);
+                    uint8_t* cave = reinterpret_cast<uint8_t*>(body + 5 + back);
+                    // Mini-trampoline right after the 64-byte stub (the alloc is
+                    // page-granular, so 16 more bytes are inside the region).
+                    uint8_t* mini = cave + 64;
+                    std::memcpy(mini, head, 5);
+                    const int64_t back2 = static_cast<int64_t>(body + 5) -
+                                          static_cast<int64_t>(reinterpret_cast<uintptr_t>(mini + 5));
+                    if (back2 < INT32_MIN || back2 > INT32_MAX)
+                    {
+                        LOG_ERR("friendly: mini-trampoline out of jmp range - restoring entry.");
+                        std::memcpy(reinterpret_cast<void*>(body), head, 5);
+                        VirtualFree(cave, 0, MEM_RELEASE);
+                    }
+                    else
+                    {
+                        uint8_t jb[5] = { 0xE9, 0, 0, 0, 0 };
+                        const int32_t r = static_cast<int32_t>(back2);
+                        std::memcpy(jb + 1, &r, 4);
+                        std::memcpy(mini + 5, jb, 5);
+                        // Point the stub's tail jmp at the mini-trampoline
+                        // (movabs rax,<imm64> lives at stub offset 0x2F).
+                        const uint64_t t = reinterpret_cast<uint64_t>(mini);
+                        std::memcpy(cave + 0x2F, &t, 8);
+                        FlushInstructionCache(GetCurrentProcess(), cave, 96);
+                        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(body), 5);
+                        g_applyTrampoline = mini;
+                        LOG_OK("friendly: apply body entry patched - trampoline %p holds the relocated prologue.",
+                               reinterpret_cast<void*>(mini));
+                    }
+                }
             }
         }
 
