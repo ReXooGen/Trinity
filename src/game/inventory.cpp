@@ -5636,7 +5636,27 @@ namespace trinity::game
             // cold, CachedPackCopies kicks a background re-scan; the client
             // row is still written synchronously so the item is not lost.
             uintptr_t copies[kMaxPackCopies] = {};
-            const int n = CachedPackCopies(clientPackSlots, clientCount, copies);
+            int n = CachedPackCopies(clientPackSlots, clientCount, copies);
+            if (n == 0)
+            {
+                // Live-caught 2026-11-12 05:38: the background worker had not
+                // filled the cache by the time the add ran, the row landed in
+                // the client copy alone and the reconcile wiped it - "add
+                // item stopped working". One SYNCHRONOUS bounded scan on
+                // cold cache beats losing every item added in the first
+                // minutes after a world load. The 5-anchor scan takes seconds;
+                // run it once and cache the result through the same worker.
+                const int sync = ResolveAllPackCopies(clientPackSlots, clientCount, copies);
+                if (sync > 1)
+                {
+                    const uint64_t gen = g_packCopiesGen.load(std::memory_order_acquire);
+                    for (int i = 1; i < sync; ++i)
+                        g_packCopies[i - 1].store(copies[i], std::memory_order_release);
+                    g_packCopyCount.store(sync - 1, std::memory_order_release);
+                    (void)gen;
+                    n = CachedPackCopies(clientPackSlots, clientCount, copies);
+                }
+            }
             const uintptr_t stride = SlotStride();
             const uintptr_t cSlot = clientPackSlots + static_cast<uintptr_t>(idx) * stride;
             uint8_t row[0xC8];
