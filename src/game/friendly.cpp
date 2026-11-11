@@ -285,6 +285,12 @@ namespace trinity::game
         //        only after the relocated instruction would have run. Entry
         //        == first instruction, so the trampoline (relocated 5 bytes +
         //        jmp entry+5) preserves the frame contract exactly.
+        // Scratch buffer for the popup-sandwich region scan (8 MB slices,
+        // file-static to keep the Install frame small).
+        constexpr size_t kTailScanCap = 0x800000;
+        static uint8_t  s_tailBuf[kTailScanCap];
+        static size_t   s_tailLen = 0;
+
         auto InstallApplyCave = [&](uintptr_t applyAddr, uintptr_t tramp)
         {
             // Stub: save volatile args, call ScaleTrustDelta, put the result in
@@ -388,19 +394,101 @@ namespace trinity::game
             }
             else
             {
-                // 2.04.08: the jmp THUNK is gone (0 hits) and the apply body
-                // (kSig_FriendlyApply3460, unique) has no static callers - a
-                // body-ENTRY cave was built and live-tested on Nov 12 2026 and
-                // it CRASHED ON MAIN-MENU ENTRY at CrimsonDesert.exe+0x18E5CF2
-                // (read of -0x50; RDI=-0x493E0, R13=0 - the same register set
-                // as the reverted 3460 realm-processor detour). Root cause:
-                // the body is also reached from the world-load ledger build
-                // with a NON-CALL entry path (dispatch tail-jump), where the
-                // mini-trampoline's return-less flow no longer holds. Entry
-                // patching is therefore BANNED on this family; the 120 ms poll
-                // stays the scaler and the popup shows the base amount until a
-                // CALL-site anchor is found. Do not re-add without one.
-                LOG_WARN("friendly: trust apply thunk absent on this TU - component poll scales the ledger; popup shows the base amount.");
+                // 2.04.08: the OLD thunk bytes are gone, but the structure is
+                // not - live-proven 2026-11-12 (RPM on the running game): the
+                // realm processor still calls a PURE 5-BYTE JMP THUNK that
+                // lands on the apply body:
+                //   apply call site  0x1418E5CE5: E8 rel32 -> 0x1418ECEA0
+                //   thunk            0x1418ECEA0: E9 rel32 -> 0x14B613670 (body)
+                // The thunk has ZERO frame semantics (it is just a jmp), so
+                // patching it with our cave is exactly the design that worked
+                // on 2.04.03-04. The body-ENTRY patch that crashed on main
+                // menu stays banned; the thunk is the safe choke point.
+                //
+                // Derivation (byte-anchored, no hardcoded addresses):
+                //   1. find the popup sandwich tail: after the apply CALL the
+                //      caller stores its bool and tests it -
+                //      `88 44 24 51 84 C0 74 1E` (mov [rsp+51],al; test al,al;
+                //      jz +1E). LIVE-UNIQUE in exec memory (1 hit image-wide).
+                //   2. walk back 5 bytes to the E8; resolve the call target.
+                //   3. the target must start with E9 (pure jmp thunk);
+                //      resolve the thunk target = the body. Anything else
+                //      refuses to patch and leaves the poll in charge.
+                //   4. patch the THUNK (not the body) with the cave;
+                //      trampoline = the body itself (the thunk only jumped).
+                uintptr_t thunkAddr = 0, bodyAddr = 0;
+                {
+                    // The caller lives in the same exec family as the body;
+                    // hunt the tail across executable memory via VirtualQuery.
+                    const uint8_t kTail[8] = { 0x88, 0x44, 0x24, 0x51, 0x84, 0xC0, 0x74, 0x1E };
+                    SYSTEM_INFO si{};
+                    GetSystemInfo(&si);
+                    uintptr_t addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+                    const uintptr_t end = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    int hits = 0;
+                    while (addr < end)
+                    {
+                        if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)))
+                        {
+                            addr += 0x1000000;
+                            continue;
+                        }
+                        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                        const size_t rsize = mbi.RegionSize;
+                        const DWORD prot = mbi.Protect & 0xFF;
+                        if (mbi.State == MEM_COMMIT &&
+                            (prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ ||
+                             prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY) &&
+                            rsize && rsize <= 0x10000000)
+                        {
+                            s_tailLen = 0;
+                            const size_t want = rsize < kTailScanCap ? rsize : kTailScanCap;
+                            if (mem::ReadBytes(base, s_tailBuf, want))
+                                s_tailLen = want;
+                            if (s_tailLen >= 8)
+                            {
+                                for (size_t i = 0; i + 5 + 8 <= s_tailLen; ++i)
+                                {
+                                    if (memcmp(s_tailBuf + i, kTail, 8) != 0)
+                                        continue;
+                                    const uintptr_t site = base + i - 5;
+                                    uint8_t callBytes[5] = {};
+                                    if (!mem::ReadBytes(site, callBytes, 5) || callBytes[0] != 0xE8)
+                                        continue;
+                                    const int32_t rel = *reinterpret_cast<const int32_t*>(callBytes + 1);
+                                    const uintptr_t tgt = site + 5 + rel;
+                                    uint8_t thunkBytes[5] = {};
+                                    if (!mem::ReadBytes(tgt, thunkBytes, 5) || thunkBytes[0] != 0xE9)
+                                        continue;
+                                    const int32_t rel2 = *reinterpret_cast<const int32_t*>(thunkBytes + 1);
+                                    bodyAddr = tgt + 5 + rel2;
+                                    thunkAddr = tgt;
+                                    ++hits;
+                                    if (hits > 1) break;
+                                }
+                            }
+                        }
+                        addr = base + (rsize ? rsize : 0x1000000);
+                    }
+                    if (hits != 1)
+                    {
+                        thunkAddr = bodyAddr = 0;
+                        LOG_WARN("friendly: popup-sandwich anchor hits=%d (need 1) - popup stays at the base amount.",
+                                 hits);
+                    }
+                }
+                if (thunkAddr && bodyAddr)
+                {
+                    LOG_OK("friendly: apply thunk derived @ 0x%p -> body 0x%p - patching the THUNK (frame-safe).",
+                           reinterpret_cast<void*>(thunkAddr), reinterpret_cast<void*>(bodyAddr));
+                    g_applyTrampoline = reinterpret_cast<void*>(bodyAddr);
+                    InstallApplyCave(thunkAddr, bodyAddr);
+                }
+                else if (!thunkAddr)
+                {
+                    LOG_WARN("friendly: trust apply thunk absent on this TU - component poll scales the ledger; popup shows the base amount.");
+                }
             }
         }
 
