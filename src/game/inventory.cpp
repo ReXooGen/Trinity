@@ -4460,6 +4460,11 @@ namespace trinity::game
         }
     }
 
+    // Quantity-only propagation into every parallel pack copy (defined near
+    // SyncMirrorRowAt below; SetQuantity in the editor path needs it first).
+    void PropagateQtyToCopies(uintptr_t clientRow, uint16_t slotIdx,
+                              uint16_t typeId, int64_t value);
+
     bool Inventory::SetQuantity(int st, int cat, int idx, int64_t value)
     {
         Item* ip = ItemAt(st, cat, idx);
@@ -4476,6 +4481,15 @@ namespace trinity::game
         // inventory transaction this session), the edit still shows but will
         // not persist - Persisted() lets the UI warn about that.
         WriteServerMirror(it.bucketIdx, it.slotIdx, it.typeId, it.qty, value);
+
+        // ...and every PARALLEL pack copy. Live-proven 2026-11-12: the client
+        // row said qty=2 while the save copy (found by the 5-anchor scan at
+        // the same index) still said 4 - the game UI reads ITS copy and the
+        // edit looked like a no-op. Same multi-copy truth the add path
+        // already respects; the index mapping is identical. The propagation
+        // helper lives next to SyncMirrorRowAt (PropagateQtyToCopies).
+        if (it.slot >= kMinPointer)
+            PropagateQtyToCopies(it.slot, it.slotIdx, it.typeId, value);
 
         it.qty = value; // reflect immediately until next Refresh
         g_inventoryMutation.fetch_add(1, std::memory_order_release);
@@ -6194,6 +6208,32 @@ namespace trinity::game
                                  std::memory_order_release);
             }
             RunBulkAdd();
+        }
+    }
+
+    // Quantity-only propagation into every parallel pack copy (definition of
+    // the forward declaration above SetQuantity). Lives AFTER the anonymous
+    // namespace that owns CachedPackCopies so the internal-linkage helpers
+    // are visible; external linkage satisfies the game-scope declaration.
+    // Live-proven 2026-11-12: the game's Item Editor UI reads ITS copy - a
+    // qty edit that skipped the copies looked like a no-op (the client row
+    // said 2, the save copy stayed 4). Cheap: cache read + one u16 type
+    // check + one u64 write per copy.
+    void PropagateQtyToCopies(uintptr_t clientRow, uint16_t slotIdx,
+                              uint16_t typeId, int64_t value)
+    {
+        const uintptr_t stride = SlotStride();
+        const uintptr_t packSlots = clientRow - static_cast<uintptr_t>(slotIdx) * stride;
+        if (packSlots < kMinPointer) return;
+        const uint16_t packCount = static_cast<uint16_t>(slotIdx + 1);
+        uintptr_t copies[kMaxPackCopies] = {};
+        const int n = CachedPackCopies(packSlots, packCount, copies);
+        for (int i = 0; i < n; ++i)
+        {
+            const uintptr_t mSlot = copies[i] + static_cast<uintptr_t>(slotIdx) * stride;
+            uint16_t mtid = 0;
+            if (Read16(mSlot + kOff_InvSlot_TypeId, &mtid) && mtid == typeId)
+                Write64(mSlot + kOff_InvSlot_Quantity, value);
         }
     }
 
