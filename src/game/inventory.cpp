@@ -1828,9 +1828,9 @@ namespace trinity::game
 
             uintptr_t foundArray = 0;
             MEMORY_BASIC_INFORMATION mbi{};
-            uintptr_t a = 0x10000000000ULL;
+            uintptr_t a = 0x1000000000ULL;
             uint64_t scanned = 0;
-            const uint64_t budget = 0x180000000ULL; // 6 GB cap
+            const uint64_t budget = 0xC00000000ULL; // 48 GB cap - heap lives at ~4.7 TB (live-proven 2026-11-12; the old [1 TB,+6 GB] window never reached the mirror)
             while (a < 0x7FF000000000ULL && scanned < budget && !foundArray)
             {
                 if (!VirtualQueryEx(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)))
@@ -1884,7 +1884,7 @@ namespace trinity::game
             // bucket array contains that bucket.
             uintptr_t bucket = 0;
             {
-                uintptr_t a2 = 0x10000000000ULL; uint64_t s2 = 0;
+                uintptr_t a2 = 0x1000000000ULL; uint64_t s2 = 0;
                 while (a2 < 0x7FF000000000ULL && s2 < budget && !bucket)
                 {
                     if (!VirtualQueryEx(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a2), &mbi, sizeof(mbi)))
@@ -1918,7 +1918,7 @@ namespace trinity::game
             uintptr_t holder = 0;
             if (bucket)
             {
-                uintptr_t a3 = 0x10000000000ULL; uint64_t s3 = 0;
+                uintptr_t a3 = 0x1000000000ULL; uint64_t s3 = 0;
                 while (a3 < 0x7FF000000000ULL && s3 < budget && !holder)
                 {
                     if (!VirtualQueryEx(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a3), &mbi, sizeof(mbi)))
@@ -1938,7 +1938,7 @@ namespace trinity::game
                             memcpy(&v, p + off, 8);
                             if (v != bucket) continue;
                             const uintptr_t cand = (b3 + off) - kOff_InvHolder_Buckets;
-                            if (cand < 0x10000000000ULL) continue;
+                            if (cand < 0x1000000000ULL) continue;
                             uint32_t bc = 0;
                             if (!Read32(cand + kOff_InvHolder_Count, &bc) || !bc || bc > 4096) continue;
                             holder = cand;
@@ -5506,7 +5506,12 @@ namespace trinity::game
             if (nA < 2) return n;
 
             MEMORY_BASIC_INFORMATION mbi{};
-            uintptr_t a = 0x10000000000ULL; uint64_t budget = 0x180000000ULL, scanned = 0;
+            // Window/budget fix (live-proven 2026-11-12): the game heap lives
+            // at ~4.7 TB; the old window [1 TB, +6 GB scanned] never reached
+            // it, so every copy scan returned 0 and adds/edits vanished.
+            // Measured live: only ~4.3 GB is committed across [64 GB, 128 TB],
+            // so a 48 GB scanned budget covers the whole heap comfortably.
+            uintptr_t a = 0x1000000000ULL; uint64_t budget = 0xC00000000ULL, scanned = 0;
             while (a < 0x7FF000000000ULL && scanned < budget && n < kMaxPackCopies)
             {
                 if (!VirtualQueryEx(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)))
@@ -5592,7 +5597,7 @@ namespace trinity::game
             if (nA >= 2)
             {
                 MEMORY_BASIC_INFORMATION mbi{};
-                uintptr_t a = 0x10000000000ULL; uint64_t budget = 0x180000000ULL, scanned = 0;
+                uintptr_t a = 0x1000000000ULL; uint64_t budget = 0xC00000000ULL, scanned = 0;
                 while (a < 0x7FF000000000ULL && scanned < budget)
                 {
                     if (!VirtualQueryEx(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)))
@@ -5831,7 +5836,7 @@ namespace trinity::game
             {
                 // inline scan (bounded) - mirrors ScanForMirror's first pass
                 MEMORY_BASIC_INFORMATION mbi{};
-                uintptr_t a = 0x10000000000ULL; uint64_t budget = 0x180000000ULL, scanned = 0;
+                uintptr_t a = 0x1000000000ULL; uint64_t budget = 0xC00000000ULL, scanned = 0;
                 while (a < 0x7FF000000000ULL && scanned < budget && !mirrorSlots)
                 {
                     if (!VirtualQueryEx(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)))
