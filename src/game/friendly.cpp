@@ -238,60 +238,7 @@ namespace trinity::game
         }
     }
 
-    bool Friendly::Install()
-    {
-        // 0. TU 2.04 ledger writer hook (SetNpc/SetPet were inlined; this shared
-        //    record writer is their 3446 successor and serves both realms).
-        //    3446-pinned: skip on 3460+ - the prologue bytes repeat across the
-        //    image, and on the moved 2.04.03 layout FindPattern can land on an
-        //    unrelated hot function (observed as during-play stutter).
-        if (core::GetGameVersion().revision < 3460)
-        {
-            if (uintptr_t ledgerAddr = mem::FindPattern(kSig_FriendlyLedgerWrite))
-            {
-                g_ledgerTarget = reinterpret_cast<void*>(ledgerAddr);
-                if (MH_CreateHook(g_ledgerTarget, reinterpret_cast<void*>(&hkLedgerWrite),
-                                  reinterpret_cast<void**>(&oLedgerWrite)) == MH_OK)
-                {
-                    MH_EnableHook(g_ledgerTarget);
-                    LOG_OK("friendly: ledger writer hook installed & enabled @ 0x%p", g_ledgerTarget);
-                    g_hooksInstalled = true;
-                }
-                else
-                {
-                    LOG_ERR("friendly: failed to create ledger writer hook @ 0x%p", g_ledgerTarget);
-                    g_ledgerTarget = nullptr;
-                }
-            }
-            else
-            {
-                LOG_INFO("friendly: ledger writer signature not present on this TU - component poll only.");
-            }
-        }
-
-        // 0c. TU 2.04.03+ (3460/3462): trust APPLY hook via a 5-byte jmp cave.
-        //     MinHook is deliberately NOT used: its detour costs a return address,
-        //     which shifts the frame the apply body reads its 5th argument from.
-        //
-        //     Two patch sites, tried in order:
-        //     1. kSig_FriendlyApplyThunk3460 - a jmp THUNK whose 5 bytes sit at
-        //        the call site (2.04.03-2.04.04). Trampoline = the jmp target.
-        //     2. 2.04.08+: the thunk is gone (0 hits) and the apply body has NO
-        //        static callers - every call site reaches it through a runtime
-        //        dispatch (site B). The body entry itself is the choke point.
-        //        Patch the body's FIRST 5 bytes; on this build they are
-        //        `mov [rsp+8],rbx` - an rsp-relative store, safe to relocate
-        //        because the stub enters with the caller's rsp and touches it
-        //        only after the relocated instruction would have run. Entry
-        //        == first instruction, so the trampoline (relocated 5 bytes +
-        //        jmp entry+5) preserves the frame contract exactly.
-        // Scratch buffer for the popup-sandwich region scan (8 MB slices,
-        // file-static to keep the Install frame small).
-        constexpr size_t kTailScanCap = 0x800000;
-        static uint8_t  s_tailBuf[kTailScanCap];
-        static size_t   s_tailLen = 0;
-
-        auto InstallApplyCave = [&](uintptr_t applyAddr, uintptr_t tramp)
+        bool InstallApplyCave(uintptr_t applyAddr, uintptr_t tramp)
         {
             // Stub: save volatile args, call ScaleTrustDelta, put the result in
             // r8, restore, tail-jump. rsp is untouched at entry and exit.
@@ -382,6 +329,133 @@ namespace trinity::game
             return true;
         };
 
+
+        // Scratch buffer for the popup-sandwich region scan (8 MB slices,
+        // file-static to keep the Install frame small).
+        constexpr size_t kTailScanCap = 0x800000;
+        static uint8_t  s_tailBuf[kTailScanCap];
+        static size_t   s_tailLen = 0;
+        // Deferred derivation: set at Install when the static thunk hunt
+        // misses; Friendly::Tick retries the exec-memory scan every 2 s
+        // until the game unpacks the caller region and the anchor appears.
+        static bool s_tryDeriveThunk = false;
+        static ULONGLONG s_nextDerive = 0;
+        static unsigned  s_deriveTries = 0;
+
+        // One derivation pass over executable memory. Returns true when the
+        // thunk was found (and patched); false keeps the retry armed.
+        bool TryDeriveApplyThunk()
+        {
+            uintptr_t thunkAddr = 0, bodyAddr = 0;
+            const uint8_t kTail[8] = { 0x88, 0x44, 0x24, 0x51, 0x84, 0xC0, 0x74, 0x1E };
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            uintptr_t addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+            const uintptr_t end = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+            MEMORY_BASIC_INFORMATION mbi{};
+            int hits = 0;
+            while (addr < end)
+            {
+                if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)))
+                {
+                    addr += 0x1000000;
+                    continue;
+                }
+                const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                const size_t rsize = mbi.RegionSize;
+                const DWORD prot = mbi.Protect & 0xFF;
+                if (mbi.State == MEM_COMMIT &&
+                    (prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ ||
+                     prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY) &&
+                    rsize && rsize <= 0x10000000)
+                {
+                    s_tailLen = 0;
+                    const size_t want = rsize < kTailScanCap ? rsize : kTailScanCap;
+                    if (mem::ReadBytes(base, s_tailBuf, want))
+                        s_tailLen = want;
+                    if (s_tailLen >= 8)
+                    {
+                        for (size_t i = 0; i + 5 + 8 <= s_tailLen; ++i)
+                        {
+                            if (memcmp(s_tailBuf + i, kTail, 8) != 0)
+                                continue;
+                            const uintptr_t site = base + i - 5;
+                            uint8_t callBytes[5] = {};
+                            if (!mem::ReadBytes(site, callBytes, 5) || callBytes[0] != 0xE8)
+                                continue;
+                            const int32_t rel = *reinterpret_cast<const int32_t*>(callBytes + 1);
+                            const uintptr_t tgt = site + 5 + rel;
+                            uint8_t thunkBytes[5] = {};
+                            if (!mem::ReadBytes(tgt, thunkBytes, 5) || thunkBytes[0] != 0xE9)
+                                continue;
+                            const int32_t rel2 = *reinterpret_cast<const int32_t*>(thunkBytes + 1);
+                            bodyAddr = tgt + 5 + rel2;
+                            thunkAddr = tgt;
+                            ++hits;
+                            if (hits > 1) break;
+                        }
+                    }
+                }
+                addr = base + (rsize ? rsize : 0x1000000);
+            }
+            if (hits != 1 || !thunkAddr)
+            {
+                return false;
+            }
+            LOG_OK("friendly: apply thunk derived @ 0x%p -> body 0x%p - patching the THUNK (frame-safe).",
+                   reinterpret_cast<void*>(thunkAddr), reinterpret_cast<void*>(bodyAddr));
+            g_applyTrampoline = reinterpret_cast<void*>(bodyAddr);
+            return InstallApplyCave(thunkAddr, bodyAddr);
+        }
+
+
+    bool Friendly::Install()
+    {
+        // 0. TU 2.04 ledger writer hook (SetNpc/SetPet were inlined; this shared
+        //    record writer is their 3446 successor and serves both realms).
+        //    3446-pinned: skip on 3460+ - the prologue bytes repeat across the
+        //    image, and on the moved 2.04.03 layout FindPattern can land on an
+        //    unrelated hot function (observed as during-play stutter).
+        if (core::GetGameVersion().revision < 3460)
+        {
+            if (uintptr_t ledgerAddr = mem::FindPattern(kSig_FriendlyLedgerWrite))
+            {
+                g_ledgerTarget = reinterpret_cast<void*>(ledgerAddr);
+                if (MH_CreateHook(g_ledgerTarget, reinterpret_cast<void*>(&hkLedgerWrite),
+                                  reinterpret_cast<void**>(&oLedgerWrite)) == MH_OK)
+                {
+                    MH_EnableHook(g_ledgerTarget);
+                    LOG_OK("friendly: ledger writer hook installed & enabled @ 0x%p", g_ledgerTarget);
+                    g_hooksInstalled = true;
+                }
+                else
+                {
+                    LOG_ERR("friendly: failed to create ledger writer hook @ 0x%p", g_ledgerTarget);
+                    g_ledgerTarget = nullptr;
+                }
+            }
+            else
+            {
+                LOG_INFO("friendly: ledger writer signature not present on this TU - component poll only.");
+            }
+        }
+
+        // 0c. TU 2.04.03+ (3460/3462): trust APPLY hook via a 5-byte jmp cave.
+        //     MinHook is deliberately NOT used: its detour costs a return address,
+        //     which shifts the frame the apply body reads its 5th argument from.
+        //
+        //     Two patch sites, tried in order:
+        //     1. kSig_FriendlyApplyThunk3460 - a jmp THUNK whose 5 bytes sit at
+        //        the call site (2.04.03-2.04.04). Trampoline = the jmp target.
+        //     2. 2.04.08+: the thunk is gone (0 hits) and the apply body has NO
+        //        static callers - every call site reaches it through a runtime
+        //        dispatch (site B). The body entry itself is the choke point.
+        //        Patch the body's FIRST 5 bytes; on this build they are
+        //        `mov [rsp+8],rbx` - an rsp-relative store, safe to relocate
+        //        because the stub enters with the caller's rsp and touches it
+        //        only after the relocated instruction would have run. Entry
+        //        == first instruction, so the trampoline (relocated 5 bytes +
+        //        jmp entry+5) preserves the frame contract exactly.
         if (core::GetGameVersion().revision >= 3460)
         {
             const uintptr_t applyAddr = mem::FindPattern(kSig_FriendlyApplyThunk3460);
@@ -416,79 +490,12 @@ namespace trinity::game
                 //      refuses to patch and leaves the poll in charge.
                 //   4. patch the THUNK (not the body) with the cave;
                 //      trampoline = the body itself (the thunk only jumped).
-                uintptr_t thunkAddr = 0, bodyAddr = 0;
-                {
-                    // The caller lives in the same exec family as the body;
-                    // hunt the tail across executable memory via VirtualQuery.
-                    const uint8_t kTail[8] = { 0x88, 0x44, 0x24, 0x51, 0x84, 0xC0, 0x74, 0x1E };
-                    SYSTEM_INFO si{};
-                    GetSystemInfo(&si);
-                    uintptr_t addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
-                    const uintptr_t end = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
-                    MEMORY_BASIC_INFORMATION mbi{};
-                    int hits = 0;
-                    while (addr < end)
-                    {
-                        if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)))
-                        {
-                            addr += 0x1000000;
-                            continue;
-                        }
-                        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-                        const size_t rsize = mbi.RegionSize;
-                        const DWORD prot = mbi.Protect & 0xFF;
-                        if (mbi.State == MEM_COMMIT &&
-                            (prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ ||
-                             prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY) &&
-                            rsize && rsize <= 0x10000000)
-                        {
-                            s_tailLen = 0;
-                            const size_t want = rsize < kTailScanCap ? rsize : kTailScanCap;
-                            if (mem::ReadBytes(base, s_tailBuf, want))
-                                s_tailLen = want;
-                            if (s_tailLen >= 8)
-                            {
-                                for (size_t i = 0; i + 5 + 8 <= s_tailLen; ++i)
-                                {
-                                    if (memcmp(s_tailBuf + i, kTail, 8) != 0)
-                                        continue;
-                                    const uintptr_t site = base + i - 5;
-                                    uint8_t callBytes[5] = {};
-                                    if (!mem::ReadBytes(site, callBytes, 5) || callBytes[0] != 0xE8)
-                                        continue;
-                                    const int32_t rel = *reinterpret_cast<const int32_t*>(callBytes + 1);
-                                    const uintptr_t tgt = site + 5 + rel;
-                                    uint8_t thunkBytes[5] = {};
-                                    if (!mem::ReadBytes(tgt, thunkBytes, 5) || thunkBytes[0] != 0xE9)
-                                        continue;
-                                    const int32_t rel2 = *reinterpret_cast<const int32_t*>(thunkBytes + 1);
-                                    bodyAddr = tgt + 5 + rel2;
-                                    thunkAddr = tgt;
-                                    ++hits;
-                                    if (hits > 1) break;
-                                }
-                            }
-                        }
-                        addr = base + (rsize ? rsize : 0x1000000);
-                    }
-                    if (hits != 1)
-                    {
-                        thunkAddr = bodyAddr = 0;
-                        LOG_WARN("friendly: popup-sandwich anchor hits=%d (need 1) - popup stays at the base amount.",
-                                 hits);
-                    }
-                }
-                if (thunkAddr && bodyAddr)
-                {
-                    LOG_OK("friendly: apply thunk derived @ 0x%p -> body 0x%p - patching the THUNK (frame-safe).",
-                           reinterpret_cast<void*>(thunkAddr), reinterpret_cast<void*>(bodyAddr));
-                    g_applyTrampoline = reinterpret_cast<void*>(bodyAddr);
-                    InstallApplyCave(thunkAddr, bodyAddr);
-                }
-                else if (!thunkAddr)
-                {
-                    LOG_WARN("friendly: trust apply thunk absent on this TU - component poll scales the ledger; popup shows the base amount.");
-                }
+                // The scan runs DEFERRED: at Install time (mod init, pre-world)
+                // the caller region is still packed and the anchor reads 0 hits
+                // (live-caught 07:59 session). Friendly::Tick retries every
+                // 2 s until it lands, then stops. The 8 MB slice cap covers
+                // the anchor at region offset 0xCEA.
+                s_tryDeriveThunk = true;
             }
         }
 
@@ -889,6 +896,27 @@ namespace trinity::game
         }
         if (st.maxTrust)
             __try { SweepMaxTrust(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        // Deferred apply-thunk derivation: the caller region unpacks later
+        // than mod init; retry every 2 s (cap 60 tries = 2 min) until the
+        // popup-sandwich anchor becomes live-unique. Once the cave lands,
+        // scaling moves to the hook and the popup follows on the FIRST gain.
+        if (s_tryDeriveThunk && !g_applyTarget)
+        {
+            const ULONGLONG nowD = GetTickCount64();
+            if (nowD >= s_nextDerive && s_deriveTries < 60)
+            {
+                s_nextDerive = nowD + 2000;
+                ++s_deriveTries;
+                __try
+                {
+                    if (TryDeriveApplyThunk())
+                        s_tryDeriveThunk = false;
+                    else if (s_deriveTries == 1 || (s_deriveTries % 10) == 0)
+                        LOG_INFO("friendly: thunk derive try %u - anchor not live yet.", s_deriveTries);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+        }
         if (writerAuthoritative) return; // the gain-writer hook owns scaling
         static ULONGLONG s_lastPoll = 0;
         const ULONGLONG now = GetTickCount64();
