@@ -3916,18 +3916,23 @@ namespace trinity::game
                 // Skip rows already at the target (mul0/Trinity b12b614 pattern):
                 // re-writing the same value every 100ms tick churns the table
                 // the transaction validator checksums for no benefit.
-                uint16_t curM = 0;
-                if (Read16(def + kOff_InvDef_MaxSlots, &curM) && curM == finalM)
+                // NOTE: the skip must not fall through past the _defaultSlotCount
+                // write - rows whose vanilla max exceeds the target (CampWareHouse
+                // 1000) hit curM == finalM on the first apply and left def at its
+                // vanilla value forever (live: row 7 stuck at def=240).
+                uint16_t curM = 0, curD = 0;
+                const bool maxOk = Read16(def + kOff_InvDef_MaxSlots, &curM) && curM == finalM;
+                uint16_t finalD = enable ? finalM : s_origTableDef[row];
+                const bool defOk = Read16(def + kOff_InvDef_DefSlots, &curD) && curD == finalD;
+                if (maxOk && defOk)
                     continue;
-                if (Write16(def + kOff_InvDef_MaxSlots, finalM))
+                if (!maxOk && Write16(def + kOff_InvDef_MaxSlots, finalM))
                     any = true;
                 // The storage UI renders "used / _defaultSlotCount" (+0x48), not
                 // /_maxSlotCount. Live-confirmed on TU 2.04.02: every table max
                 // and bucket cap showed 700 while the game still displayed
                 // 156/240. Raise the default column too, so the denominator the
                 // player actually sees follows the raised cap.
-                uint16_t finalD = enable ? finalM : s_origTableDef[row];
-                uint16_t curD = 0;
                 if (Read16(def + kOff_InvDef_DefSlots, &curD) && curD != finalD &&
                     Write16(def + kOff_InvDef_DefSlots, finalD))
                 {
@@ -3935,8 +3940,8 @@ namespace trinity::game
                     ++rowsWritten;
                 }
             }
-            if (logTable)
-                LOG("inventory: slot table: %d/%u row(s) set to def=%u (UI snapshot may read elsewhere on this TU).",
+            if (logTable && rowsWritten > 0)
+                LOG("inventory: slot table: %d/%u row(s) set to def=%u.",
                     rowsWritten, static_cast<unsigned>(count),
                     static_cast<unsigned>(targetM));
             return any;
@@ -4184,11 +4189,19 @@ namespace trinity::game
 
             // Slot caps live on bucket objects that a save load destroys and rebuilds.
             // SetAllSlotSizes skips buckets that already match, so re-driving it costs a u16 read per bucket.
-            if (st.invSlotSize && Player::Ready() && !g_commitActive.load(std::memory_order_acquire))
+            // The TABLE half runs even before a world exists (main menu): the
+            // game's inventory UI builds its per-load snapshot of
+            // _defaultSlotCount during the load, so a toggle first flipped in
+            // the menu - or any load AFTER the toggle - must find the table
+            // already stamped, or the UI renders the vanilla denominator until
+            // the next save reload (live: toggle at 06:34, load 07:00, UI still
+            // 50; reload 07:02, UI 700 - table was 700 the whole time).
+            if (st.invSlotSize && !g_commitActive.load(std::memory_order_acquire))
             {
                 static ULONGLONG s_lastSlotTick = 0;
                 const ULONGLONG now = GetTickCount64();
-                if (now - s_lastSlotTick >= 1000)
+                const ULONGLONG cadence = Player::Ready() ? 1000 : 4000;
+                if (now - s_lastSlotTick >= cadence)
                 {
                     s_lastSlotTick = now;
                     if (Inventory::SetAllSlotSizes(true, st.invSlotSizeVal))
@@ -5693,6 +5706,67 @@ namespace trinity::game
             return true; // client row is always written; copies may lag one add
         }
 
+        // --- Realm-explicit pack append (2.04.08, live-proven 2026-11-12) ----
+        // The "parallel copies" model was wrong. Measured on the running game
+        // (pip 45528, 3.17 GiB swept): exactly ONE array image-wide carries the
+        // pack's 5-anchor signature, and it is the SERVER holder's bucket. The
+        // client holder owns a DIFFERENT array. So the old anchor scan was
+        // writing into the server array and reporting it as a "copy", leaving
+        // the client array untouched - which is exactly what the user saw:
+        //   client bucket 0x3C4671D5130 -> slots 0x3C433F26000, used 157, slot138 EMPTY
+        //   server bucket 0x3C5071E3300 -> slots 0x3C3FBDA2000, used 147, slot138 tid=6612
+        // The item was live on the server and invisible in the client UI.
+        //
+        // Both realms own their own pack bucket and their own free-slot
+        // cursor, so the append drives EACH holder separately: same item, each
+        // at that holder's own first free row, used+1 on that holder's own
+        // bucket. No scan, no cache, no cross-realm index assumption.
+        struct PackTarget { uintptr_t holder; uintptr_t bucket; uintptr_t slots; uint16_t count; };
+
+        bool FindPackTarget(uintptr_t holder, PackTarget* out)
+        {
+            if (holder < kMinPointer || !HolderLooksValid(holder)) return false;
+            uintptr_t buckets = 0; uint32_t bn = 0;
+            if (!ReadPtr(holder + kOff_InvHolder_Buckets, &buckets) || buckets < kMinPointer ||
+                !Read32(holder + kOff_InvHolder_Count, &bn) || !bn || bn > 4096) return false;
+            for (uint32_t i = 0; i < bn; ++i)
+            {
+                uintptr_t b = 0; uint16_t t = 0;
+                if (!ReadPtr(buckets + static_cast<uintptr_t>(i) * 8, &b) || b < kMinPointer) continue;
+                if (!Read16(b + kOff_InvBucket_Type, &t) || t != 1) continue;
+                uintptr_t slots = 0; uint16_t count = 0;
+                if (!ReadPtr(b + kOff_InvBucket_Slots, &slots) || slots < kMinPointer) continue;
+                if (!Read16(b + kOff_InvBucket_Count, &count) || !count) continue;
+                out->holder = holder; out->bucket = b; out->slots = slots; out->count = count;
+                return true;
+            }
+            return false;
+        }
+
+        // Writes the constructed row into one holder's pack, at that holder's
+        // own first free index. Returns the index used, or -1.
+        int AppendRowToHolder(const PackTarget& t, const uint8_t* row, uintptr_t stride)
+        {
+            int freeIdx = -1;
+            for (uint16_t i = 0; i < t.count; ++i)
+            {
+                const uintptr_t s = t.slots + static_cast<uintptr_t>(i) * stride;
+                uint64_t inst = 0; uint16_t tid = 0;
+                if (!Read64(s + kOff_ItemVal_InstanceId, &inst) ||
+                    !Read16(s + kOff_InvSlot_TypeId, &tid)) continue;
+                if (inst == 0xFFFFFFFFFFFFFFFF || tid == 0 || tid == kInvSlot_EmptyType)
+                { freeIdx = i; break; }
+            }
+            if (freeIdx < 0) return -1;
+            const uintptr_t dst = t.slots + static_cast<uintptr_t>(freeIdx) * stride;
+            for (size_t bi = 0; bi < stride; ++bi)
+                if (!Write8(dst + bi, row[bi])) return -1;
+            uint16_t used = 0;
+            if (Read16(t.bucket + kOff_InvBucket_UsedSlots, &used))
+                Write16(t.bucket + kOff_InvBucket_UsedSlots, static_cast<uint16_t>(used + 1));
+            return freeIdx;
+        }
+
         // Direct slot-append with multi-copy propagation (rev >= 3460):
         // the native add path writes into a holder whose container is no
         // longer the live pack (proven: added InstIDs vanish), so instead we
@@ -5757,24 +5831,35 @@ namespace trinity::game
             *reinterpret_cast<uint64_t*>(itemVal + 0x30) = 0xFFFFFFFFFFFFFFFF;
             *reinterpret_cast<uint32_t*>(itemVal + 0x8C) = 0xFFFFFFFF;
 
-            // 4) write into the client row, then propagate to all copies
+            // 4) write into the client row, then into the server row.
             const uintptr_t cSlot = slots + static_cast<uintptr_t>(freeIdx) * stride;
             for (size_t bi = 0; bi < stride; ++bi)
                 if (!Write8(cSlot + bi, itemVal[bi])) { *reason = "client row write failed"; return false; }
 
-            int copies = 0;
-            SyncMirrorRowAt(slots, count, static_cast<uint16_t>(freeIdx), &copies);
-
-            // 5) used-slots bookkeeping on the pack bucket
+            // 5) used-slots bookkeeping on the client pack bucket
             uint16_t used = 0;
             if (Read16(pack + kOff_InvBucket_UsedSlots, &used))
-                Write16(pack + kOff_InvBucket_UsedSlots, used + 1);
+                Write16(pack + kOff_InvBucket_UsedSlots, static_cast<uint16_t>(used + 1));
+
+            // 6) the SERVER realm owns its own pack array and its own free
+            //    cursor. Writing only the client side leaves the item live on
+            //    one realm and invisible on the other - live-caught today:
+            //    client slot 138 empty, server slot 138 = the added shield.
+            //    Each realm gets the same row at its own first free index.
+            int serverIdx = -1;
+            const uintptr_t serverH = ServerHolder();
+            if (serverH && serverH != clientH)
+            {
+                PackTarget st{};
+                if (FindPackTarget(serverH, &st))
+                    serverIdx = AppendRowToHolder(st, itemVal, stride);
+            }
 
             g_inventoryMutation.fetch_add(1, std::memory_order_release);
             char nm[64] = "";
             if (!DisplayNameForType(typeId, nm, sizeof(nm))) snprintf(nm, sizeof(nm), "Item #%u", typeId);
-            LOG("inventory: direct-append %s x%lld -> slot %d (propagated to %d parallel cop%s) - live.",
-                nm, static_cast<long long>(qty), freeIdx, copies, copies == 1 ? "y" : "ies");
+            LOG("inventory: direct-append %s x%lld -> client slot %d, server slot %d - live.",
+                nm, static_cast<long long>(qty), freeIdx, serverIdx);
             return true;
         }
 
@@ -5813,100 +5898,48 @@ namespace trinity::game
             }
             if (idx < 0) { *reason = "no existing stack of this item"; return false; }
 
-            // find the mirror (validated save-copy walk first, bounded scan
-            // second) - identical rules to the background scan
-            uintptr_t mSlots0 = 0; uint16_t mCount0 = 0;
-            const bool haveMirror = ResolveMirrorSlots(slots, count, &mSlots0, &mCount0);
-            if (!haveMirror) { *reason = "mirror not found"; return false; }
+            // No mirror hunt: the server realm is reached explicitly below,
+            // by holder. The old 5-anchor sweep here ran a multi-GB scan
+            // synchronously on the game thread for an array that, on this TU,
+            // belongs to the server holder anyway (live-proven 2026-11-12).
+            const uintptr_t clientSlot = slots + static_cast<uintptr_t>(idx) * stride;
 
-            // find the mirror by the 5-anchor scan (same algorithm as the tool)
-            struct Anchor { uint16_t idx; uint64_t id; } anchors[5]{}; int nA = 0;
-            for (uint16_t i = 0; i < count && nA < 5; i += 10)
-            {
-                uint64_t v = 0;
-                if (!Read64(slots + static_cast<uintptr_t>(i) * stride, &v)) break;
-                if (v > 0 && v < 0x1000000) { anchors[nA++] = { i, v }; }
-            }
-            if (nA < 2) { *reason = "not enough anchors"; return false; }
-            if (g_mirrorScanBusy.exchange(true, std::memory_order_acq_rel)) { *reason = "scan busy"; return false; }
-            g_mirrorScanBusy.store(false, std::memory_order_release);
+            // Overwrite the FULL 0xC8 row in the client, then mirror the same
+            // row into the SERVER holder's own pack at the row holding the
+            // same type. The realms own separate arrays and separate used
+            // counters (proven live today), so a client-only bump leaves the
+            // stack short on the realm the UI reads from.
+            Write64(clientSlot + kOff_InvSlot_Quantity, static_cast<uint64_t>(curQty + qty));
 
-            // reuse the worker: scan synchronously here (it is ~2-5 s, one-shot)
-            uintptr_t mirrorSlots = 0;
+            uint8_t row[0xC8];
+            int serverQty = -1;
+            const uintptr_t serverH = ServerHolder();
+            if (serverH && serverH != clientH && mem::ReadBytes(clientSlot, row, sizeof(row)))
             {
-                // inline scan (bounded) - mirrors ScanForMirror's first pass
-                MEMORY_BASIC_INFORMATION mbi{};
-                uintptr_t a = 0x1000000000ULL; uint64_t budget = 0xC00000000ULL, scanned = 0;
-                while (a < 0x7FF000000000ULL && scanned < budget && !mirrorSlots)
+                PackTarget st{};
+                if (FindPackTarget(serverH, &st))
                 {
-                    if (!VirtualQueryEx(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)))
-                    { a += 0x1000000ULL; continue; }
-                    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-                    const size_t size = mbi.RegionSize;
-                    const bool containsClient = slots >= base && slots < base + size;
-                    if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
-                        mbi.Protect == PAGE_READWRITE && size >= stride * 2 &&
-                        size <= 0x10000000 && !containsClient)
+                    for (uint16_t i = 0; i < st.count; ++i)
                     {
-                        static thread_local uint8_t* tbuf = nullptr; static size_t tcap = 0;
-                        if (size > tcap) { free(tbuf); tbuf = static_cast<uint8_t*>(malloc(size)); tcap = tbuf ? size : 0; }
-                        if (!tbuf) break;
-                        if (!mem::ReadBytes(base, tbuf, size)) { a = base + size; continue; }
-                        const uint8_t* p = tbuf; const size_t n = size;
-                        for (size_t off = 0; off + stride + 8 <= n; off += 8)
-                        {
-                            uint64_t v0 = 0; memcpy(&v0, p + off, 8);
-                            if (v0 != anchors[0].id) continue;
-                            bool all = true;
-                            for (int k = 1; k < nA; ++k)
-                            {
-                                const size_t o2 = off + static_cast<size_t>(anchors[k].idx - anchors[0].idx) * stride;
-                                uint64_t vk = 0;
-                                if (o2 + 8 > n) { all = false; break; }
-                                memcpy(&vk, p + o2, 8);
-                                if (vk != anchors[k].id) { all = false; break; }
-                            }
-                            if (all) { mirrorSlots = base + off; break; }
-                        }
-                        scanned += size;
+                        const uintptr_t s = st.slots + static_cast<uintptr_t>(i) * stride;
+                        uint16_t tid = 0;
+                        if (!Read16(s + kOff_InvSlot_TypeId, &tid) || tid != typeId) continue;
+                        for (size_t bi = 0; bi < stride; ++bi)
+                            if (!Write8(s + bi, row[bi])) break;
+                        uint64_t sq = 0;
+                        if (Read64(s + kOff_InvSlot_Quantity, &sq)) serverQty = static_cast<int>(sq);
+                        break;
                     }
-                    a = base + size;
-                    if (!size) a += 0x1000000ULL;
                 }
             }
-            if (!mirrorSlots) { mirrorSlots = mSlots0; }
 
-            if (!mirrorSlots) { *reason = "mirror not found"; return false; }
-
-            // The mirror is INDEX-ALIGNED to the client (proven live: the only
-            // mismatches after a drop are rows the engine resets to -1). So the
-            // mirror row is at the SAME index - no instance-id search needed,
-            // and a dropped-then-re-added item simply gets its row rewritten.
-            const uintptr_t clientSlot = slots + static_cast<uintptr_t>(idx) * stride;
-            uint16_t mirrorCount = mCount0;
-            if (mirrorSlots == mSlots0)
-            {
-                // bare-array mirror: count = client count, index-aligned
-            }
-            if (!mirrorSlots || idx >= mirrorCount) { *reason = "mirror row out of range"; return false; }
-
-            // Overwrite the FULL 0xC8 row in the mirror from the client row.
-            // This repairs -1 rows after a drop and carries every field the
-            // engine expects (both keys, durability, sockets, dye...).
-            // Propagate the full row into EVERY parallel pack copy, then
-            // bump the client quantity (copies get the same bumped row).
-            Write64(clientSlot + kOff_InvSlot_Quantity, static_cast<uint64_t>(curQty + qty));
-            int copies = 0;
-            SyncMirrorRowAt(slots, count, static_cast<uint16_t>(idx), &copies);
             const int64_t newClient = curQty + qty;
-            const int64_t newMirror = curQty + qty;
             g_inventoryMutation.fetch_add(1, std::memory_order_release);
             char nm[64] = "";
             if (!DisplayNameForType(typeId, nm, sizeof(nm))) snprintf(nm, sizeof(nm), "Item #%u", typeId);
-            LOG("inventory: stack-merge %s +%lld (client %lld->%lld, propagated to %d cop%s) - live.",
+            LOG("inventory: stack-merge %s +%lld (client %lld->%lld, server qty %d) - live.",
                 nm, static_cast<long long>(qty),
-                static_cast<long long>(curQty), static_cast<long long>(newClient),
-                copies, copies == 1 ? "y" : "ies");
+                static_cast<long long>(curQty), static_cast<long long>(newClient), serverQty);
             return true;
         }
 
@@ -6079,12 +6112,26 @@ namespace trinity::game
                         {
                             uint64_t iid = 0;
                             if (!Read64(cslots + static_cast<uintptr_t>(i) * stride, &iid) || iid != id) continue;
-                            int copies = 0;
-                            if (SyncMirrorRowAt(cslots, ccount, i, &copies))
-                                LOG("inventory: row synced into %d parallel pack cop%s for new item %u (slot %u) - save-safe.",
-                                    copies, copies == 1 ? "y" : "ies", typeId, static_cast<unsigned>(i));
+                            // Mirror the freshly added row into the SERVER
+                            // holder's own pack (same type, its own index).
+                            // The anchor-scan "copies" model was wrong on this
+                            // TU: the only array carrying the pack signature is
+                            // the server's, so the realms are written explicitly.
+                            int sidx = -1;
+                            uint8_t nrow[0xC8];
+                            const uintptr_t sH = ServerHolder();
+                            if (sH && sH != clientH &&
+                                mem::ReadBytes(cslots + static_cast<uintptr_t>(i) * stride, nrow, sizeof(nrow)))
+                            {
+                                PackTarget st{};
+                                if (FindPackTarget(sH, &st))
+                                    sidx = AppendRowToHolder(st, nrow, stride);
+                            }
+                            if (sidx >= 0)
+                                LOG("inventory: new item %u synced into server slot %d (client slot %u) - save-safe.",
+                                    typeId, sidx, static_cast<unsigned>(i));
                             else
-                                LOG_WARN("inventory: mirror rows for new item %u (slot %u) NOT synced - avoid saving until a stack-merge repairs it.",
+                                LOG_WARN("inventory: new item %u (client slot %u) has NO server row - avoid saving until a stack-merge repairs it.",
                                          typeId, static_cast<unsigned>(i));
                             break;
                         }
@@ -6230,15 +6277,31 @@ namespace trinity::game
         const uintptr_t stride = SlotStride();
         const uintptr_t packSlots = clientRow - static_cast<uintptr_t>(slotIdx) * stride;
         if (packSlots < kMinPointer) return;
-        const uint16_t packCount = static_cast<uint16_t>(slotIdx + 1);
-        uintptr_t copies[kMaxPackCopies] = {};
-        const int n = CachedPackCopies(packSlots, packCount, copies);
-        for (int i = 0; i < n; ++i)
+        // The server realm keeps its own pack array; the edited quantity has to
+        // land on the row holding the same type there, or the realms disagree
+        // and the next reconcile overwrites the edit.
+        const uintptr_t sH = ServerHolder();
+        if (sH < kMinPointer || !HolderLooksValid(sH)) return;
+        uintptr_t cb = 0; uint32_t bn = 0;
+        if (!ReadPtr(sH + kOff_InvHolder_Buckets, &cb) || cb < kMinPointer ||
+            !Read32(sH + kOff_InvHolder_Count, &bn) || !bn || bn > 4096) return;
+        for (uint32_t i = 0; i < bn; ++i)
         {
-            const uintptr_t mSlot = copies[i] + static_cast<uintptr_t>(slotIdx) * stride;
-            uint16_t mtid = 0;
-            if (Read16(mSlot + kOff_InvSlot_TypeId, &mtid) && mtid == typeId)
-                Write64(mSlot + kOff_InvSlot_Quantity, value);
+            uintptr_t b = 0; uint16_t t = 0;
+            if (!ReadPtr(cb + static_cast<uintptr_t>(i) * 8, &b) || b < kMinPointer) continue;
+            if (!Read16(b + kOff_InvBucket_Type, &t) || t != 1) continue;
+            uintptr_t slots = 0; uint16_t count = 0;
+            if (!ReadPtr(b + kOff_InvBucket_Slots, &slots) || slots < kMinPointer) continue;
+            if (!Read16(b + kOff_InvBucket_Count, &count) || !count) continue;
+            for (uint16_t s = 0; s < count; ++s)
+            {
+                const uintptr_t row = slots + static_cast<uintptr_t>(s) * stride;
+                uint16_t mtid = 0;
+                if (!Read16(row + kOff_InvSlot_TypeId, &mtid) || mtid != typeId) continue;
+                Write64(row + kOff_InvSlot_Quantity, static_cast<uint64_t>(value));
+                return;
+            }
+            return;
         }
     }
 

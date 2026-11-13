@@ -6,6 +6,9 @@
 #include <mutex>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
+#include <future>
+#include <atomic>
 #include <windows.h>
 #include <MinHook.h>
 
@@ -336,22 +339,33 @@ namespace trinity::game
         static uint8_t  s_tailBuf[kTailScanCap];
         static size_t   s_tailLen = 0;
         // Deferred derivation: set at Install when the static thunk hunt
-        // misses; Friendly::Tick retries the exec-memory scan every 2 s
-        // until the game unpacks the caller region and the anchor appears.
+        // misses; retried until the game unpacks the caller region and the
+        // anchor appears.
+        //
+        // Two hard rules learned the expensive way (live 2026-11-12, 08:01):
+        //   1. The retry must NOT live behind the trustMult toggle. It used to:
+        //      turning the switch off mid-derive stranded the hook forever,
+        //      so the multiplier was never installed and the feature silently
+        //      did nothing. Deriving the cave is independent of the switch.
+        //   2. The scan must NOT run on the game thread. It walks every
+        //      executable region (~205 MB live) - doing that on Tick stalled
+        //      the frame every 2 s, which is the "repeated frame drop" the
+        //      user reported. The sweep runs on a worker; Tick only patches.
         static bool s_tryDeriveThunk = false;
         static ULONGLONG s_nextDerive = 0;
         static unsigned  s_deriveTries = 0;
+        static std::future<int> s_deriveFut;              // 1 hit / 0 miss / 2 ambiguous
+        static std::atomic<uintptr_t> s_deriveThunk{ 0 };
+        static std::atomic<uintptr_t> s_deriveBody{ 0 };
 
-        // One derivation pass over executable memory. Returns true when the
-        // thunk was found (and patched); false keeps the retry armed.
-        bool TryDeriveApplyThunk()
+        // Scan-only. Returns 1 (unique, addresses out), 0 (no hit), 2 (ambiguous).
+        int ScanApplyThunkRange(uintptr_t from, uintptr_t to,
+                                uintptr_t* outThunk, uintptr_t* outBody)
         {
             uintptr_t thunkAddr = 0, bodyAddr = 0;
             const uint8_t kTail[8] = { 0x88, 0x44, 0x24, 0x51, 0x84, 0xC0, 0x74, 0x1E };
-            SYSTEM_INFO si{};
-            GetSystemInfo(&si);
-            uintptr_t addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
-            const uintptr_t end = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+            uintptr_t addr = from;
+            const uintptr_t end = to;
             MEMORY_BASIC_INFORMATION mbi{};
             int hits = 0;
             while (addr < end)
@@ -369,17 +383,26 @@ namespace trinity::game
                      prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY) &&
                     rsize && rsize <= 0x10000000)
                 {
-                    s_tailLen = 0;
-                    const size_t want = rsize < kTailScanCap ? rsize : kTailScanCap;
-                    if (mem::ReadBytes(base, s_tailBuf, want))
-                        s_tailLen = want;
-                    if (s_tailLen >= 8)
+                    // Read the region in kTailScanCap slices: the caller region
+                    // has grown to 89 MB on live 2.04.08 sessions and the
+                    // anchor sits ~25 MB in - reading only the first slice
+                    // never reaches it (live-caught: 120 derive tries, 0 hits,
+                    // while the identical scan from outside found it instantly).
+                    const size_t slices = (rsize + kTailScanCap - 1) / kTailScanCap;
+                    for (size_t sl = 0; sl < slices && hits <= 1; ++sl)
                     {
+                        const uintptr_t sBase = base + sl * kTailScanCap;
+                        const size_t want = (rsize - sl * kTailScanCap) < kTailScanCap
+                            ? (rsize - sl * kTailScanCap) : kTailScanCap;
+                        s_tailLen = 0;
+                        if (mem::ReadBytes(sBase, s_tailBuf, want))
+                            s_tailLen = want;
+                        if (s_tailLen < 8) continue;
                         for (size_t i = 0; i + 5 + 8 <= s_tailLen; ++i)
                         {
                             if (memcmp(s_tailBuf + i, kTail, 8) != 0)
                                 continue;
-                            const uintptr_t site = base + i - 5;
+                            const uintptr_t site = sBase + i - 5;
                             uint8_t callBytes[5] = {};
                             if (!mem::ReadBytes(site, callBytes, 5) || callBytes[0] != 0xE8)
                                 continue;
@@ -399,13 +422,38 @@ namespace trinity::game
                 addr = base + (rsize ? rsize : 0x1000000);
             }
             if (hits != 1 || !thunkAddr)
+                return hits > 1 ? 2 : 0;
+            *outThunk = thunkAddr;
+            *outBody = bodyAddr;
+            return 1;
+        }
+
+        // Whole-image derivation: the fast pass covers the main module (the
+        // anchor lives in its unpacked .text), the full sweep only on later
+        // tries for the case the region was mapped elsewhere.
+        int ScanApplyThunk(bool fullSweep)
+        {
+            uintptr_t thunkAddr = 0, bodyAddr = 0;
+            const uintptr_t imgBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+            if (imgBase)
             {
-                return false;
+                SYSTEM_INFO si{};
+                GetSystemInfo(&si);
+                uintptr_t hi = imgBase + 0x20000000ULL;
+                const uintptr_t maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+                if (hi > maxAddr) hi = maxAddr;
+                const int fast = ScanApplyThunkRange(imgBase, hi, &thunkAddr, &bodyAddr);
+                if (fast == 1) { s_deriveThunk.store(thunkAddr); s_deriveBody.store(bodyAddr); return 1; }
+                if (fast == 2) return 2;
             }
-            LOG_OK("friendly: apply thunk derived @ 0x%p -> body 0x%p - patching the THUNK (frame-safe).",
-                   reinterpret_cast<void*>(thunkAddr), reinterpret_cast<void*>(bodyAddr));
-            g_applyTrampoline = reinterpret_cast<void*>(bodyAddr);
-            return InstallApplyCave(thunkAddr, bodyAddr);
+            if (!fullSweep) return 0;
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            const int r = ScanApplyThunkRange(reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress),
+                                              reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress),
+                                              &thunkAddr, &bodyAddr);
+            if (r == 1) { s_deriveThunk.store(thunkAddr); s_deriveBody.store(bodyAddr); }
+            return r;
         }
 
 
@@ -863,6 +911,49 @@ namespace trinity::game
         }
     }
 
+    // Drives the deferred thunk derivation. Kept out of Friendly::Tick's
+    // frame because std::future's destructor (object unwinding) cannot
+    // coexist with the __try blocks Tick uses for the sweep and poll.
+    void PumpApplyThunkDerive()
+    {
+        if (!s_tryDeriveThunk || g_applyTarget) return;
+        if (s_deriveFut.valid())
+        {
+            if (s_deriveFut.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                return;
+            const int r = s_deriveFut.get();
+            if (r == 1)
+            {
+                const uintptr_t tw = s_deriveThunk.load();
+                const uintptr_t tb = s_deriveBody.load();
+                LOG_OK("friendly: apply thunk derived @ 0x%p -> body 0x%p - patching the THUNK (frame-safe).",
+                       reinterpret_cast<void*>(tw), reinterpret_cast<void*>(tb));
+                g_applyTrampoline = reinterpret_cast<void*>(tb);
+                if (InstallApplyCave(tw, tb))
+                    s_tryDeriveThunk = false;
+                else
+                    s_nextDerive = GetTickCount64() + 3000;
+            }
+            else if (r == 2)
+            {
+                // Two sites look identical - never guess a patch target.
+                LOG_ERR("friendly: apply thunk derive is AMBIGUOUS (2+ anchored sites) - refusing to patch, poll stays in charge.");
+                s_nextDerive = GetTickCount64() + 3000;
+            }
+            return;
+        }
+        const ULONGLONG nowD = GetTickCount64();
+        if (nowD < s_nextDerive || s_deriveTries >= 600) return;
+        s_nextDerive = nowD + 3000;
+        ++s_deriveTries;
+        const bool full = (s_deriveTries % 3) == 0;
+        try { s_deriveFut = std::async(std::launch::async, [full] { return ScanApplyThunk(full); }); }
+        catch (...) {}
+        if (s_deriveTries == 1 || (s_deriveTries % 20) == 0)
+            LOG_INFO("friendly: thunk derive try %u (worker, %s) - anchor not live yet.",
+                     s_deriveTries, full ? "full sweep" : "image");
+    }
+
     void Friendly::Tick()
     {
         // 2.04.03 (3460, live-verified via the f3460 in-process diagnostic):
@@ -887,6 +978,15 @@ namespace trinity::game
         const bool writerAuthoritative = (!is3460 && g_hooksInstalled) || applyHookLive;
         if (core::GetGameVersion().revision < 3400) return;
         const State& st = State::Get();
+
+        // Deferred apply-thunk derivation runs REGARDLESS of the toggle: the
+        // cave has to exist before the first multiplied gain, and gating it on
+        // the switch meant switching it off mid-derive stranded the hook for
+        // the rest of the session (live-caught 08:01 today - one try, then
+        // silence, and the multiplier never worked again).
+        if (s_tryDeriveThunk && !g_applyTarget)
+            PumpApplyThunkDerive();
+
         if (!st.trustMult || st.trustMultVal <= 1.0f)
         {
             // Re-arm the seeding so the next enable snapshots fresh baselines
@@ -896,27 +996,6 @@ namespace trinity::game
         }
         if (st.maxTrust)
             __try { SweepMaxTrust(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        // Deferred apply-thunk derivation: the caller region unpacks later
-        // than mod init; retry every 2 s (cap 60 tries = 2 min) until the
-        // popup-sandwich anchor becomes live-unique. Once the cave lands,
-        // scaling moves to the hook and the popup follows on the FIRST gain.
-        if (s_tryDeriveThunk && !g_applyTarget)
-        {
-            const ULONGLONG nowD = GetTickCount64();
-            if (nowD >= s_nextDerive && s_deriveTries < 60)
-            {
-                s_nextDerive = nowD + 2000;
-                ++s_deriveTries;
-                __try
-                {
-                    if (TryDeriveApplyThunk())
-                        s_tryDeriveThunk = false;
-                    else if (s_deriveTries == 1 || (s_deriveTries % 10) == 0)
-                        LOG_INFO("friendly: thunk derive try %u - anchor not live yet.", s_deriveTries);
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER) {}
-            }
-        }
         if (writerAuthoritative) return; // the gain-writer hook owns scaling
         static ULONGLONG s_lastPoll = 0;
         const ULONGLONG now = GetTickCount64();
@@ -928,6 +1007,11 @@ namespace trinity::game
 
     void Friendly::Remove()
     {
+        // A derive worker may still be sweeping executable memory. Join it
+        // before the module can unload: a detached sweep touching a freed
+        // image is the one crash this path could produce.
+        s_tryDeriveThunk = false;
+        if (s_deriveFut.valid()) s_deriveFut.wait();
         if (g_applyTarget)
         {
             // Restore the original `jmp` thunk bytes. The cave itself is left
