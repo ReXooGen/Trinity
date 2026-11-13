@@ -267,31 +267,34 @@ namespace trinity::game
             std::memcpy(stub + 0x14, &fnAddr, 8);
             std::memcpy(stub + 0x2F, &jmpAddr, 8);
 
-            // The 5-byte jmp back to the patch site is a rel32, so the cave must
-            // sit within +-2 GB of the game image. A plain VirtualAlloc(nullptr)
-            // returns a high address outside that range. Walk a hint downward
-            // from the top of the image until an allocation lands close enough.
+            // The 5-byte jmp back to the patch site is a rel32, so the cave
+            // must sit within +-2 GB of the patch site. Walk REAL free holes
+            // from VirtualQuery instead of a hint grid: the image area is
+            // packed with game allocations, and a 16 MB grid steps over the
+            // small holes that actually accept an allocation (live: 0x13FD50000,
+            // 1 MB free, delta -0x1B9CEA0 - well inside jmp range - while all
+            // 240 grid hints failed and the hook never installed).
             void* cave = nullptr;
             {
-                const uintptr_t hintBase = applyAddr & ~uintptr_t(0xFFFF);
-                for (int64_t delta = 0x1000000; delta <= 0x78000000; delta += 0x1000000)
+                MEMORY_BASIC_INFORMATION m{};
+                uintptr_t a = (applyAddr > 0x7F000000ULL) ? (applyAddr - 0x7F000000ULL) : 0x10000ULL;
+                const uintptr_t hiA = applyAddr + 0x7F000000ULL;
+                a &= ~uintptr_t(0xFFFF);
+                while (a < hiA && !cave)
                 {
-                    for (int64_t sign : { -1, 1 })
+                    if (!VirtualQuery(reinterpret_cast<LPCVOID>(a), &m, sizeof(m)))
+                    { a += 0x100000; continue; }
+                    const uintptr_t base = reinterpret_cast<uintptr_t>(m.BaseAddress);
+                    const size_t size = m.RegionSize;
+                    if (m.State == MEM_FREE && size >= sizeof(stub))
                     {
-                        const uintptr_t hint = hintBase + sign * delta;
-                        cave = VirtualAlloc(reinterpret_cast<void*>(hint), sizeof(stub),
-                                            MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-                        if (cave)
+                        for (uintptr_t off = 0; off + sizeof(stub) <= size && !cave; off += 0x10000)
                         {
-                            const int64_t d = static_cast<int64_t>(
-                                reinterpret_cast<uintptr_t>(cave)) - static_cast<int64_t>(applyAddr);
-                            if (d >= INT32_MIN && d <= INT32_MAX)
-                                break;
-                            VirtualFree(cave, 0, MEM_RELEASE);
-                            cave = nullptr;
+                            cave = VirtualAlloc(reinterpret_cast<void*>(base + off), sizeof(stub),
+                                                MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
                         }
                     }
-                    if (cave) break;
+                    a = base + (size ? size : 0x100000);
                 }
             }
             DWORD oldProt = 0;
