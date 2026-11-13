@@ -2132,6 +2132,23 @@ namespace trinity::gui
             return;
         }
 
+        // Live pack gauge. The GAME's own footer bakes the denominator at load
+        // time and does not re-render it while the screen stays open (live:
+        // bucket cycled 700->50->700 under toggles, footer never moved). This
+        // row reads the live bucket every frame, so the user always sees the
+        // truth: applied cap and real used slots.
+        {
+            int defSlots = 0, cap = 0;
+            const bool have = game::Inventory::StorageSlots(0, &defSlots, &cap);
+            const int used = game::Inventory::StorageUsedSlots(0);
+            if (have && used >= 0)
+            {
+                char gauge[96];
+                snprintf(gauge, sizeof(gauge), "%s: %d / %d", LOC("Pack slots (live)"), used, cap);
+                ui::Option(gauge, LOC("Real-time slot usage from the live bucket - the game's own footer only refreshes on inventory reopen or save load."));
+            }
+        }
+
         game::Inventory::Refresh();
 
         // One row per storage that actually holds something. Listed first so

@@ -71,6 +71,7 @@ namespace trinity::game
         // Total items in a storage, across all its categories - for a count on
         // the storage row without walking its categories.
         static int         StorageItemCount(int st);
+        static int         StorageUsedSlots(int st); // live bucket+0x12
 
         // Categories within one storage, rebuilt per Refresh() from the
         // categories actually present there, in the game's own tab order. Never

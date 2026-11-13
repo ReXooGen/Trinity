@@ -1357,6 +1357,7 @@ namespace trinity::game
                        std::vector<Item> items; };
         struct Storage { uint16_t type; char name[96]; char key[48]; int rank;
                          uint16_t defSlots; uint16_t maxSlots; bool haveSlots;
+                         uint16_t usedSlots; uint16_t bucketCap;
                          bool gameNamed; std::vector<Group> groups; };
         std::vector<Storage> g_storages;
         ULONGLONG g_lastRefresh = 0;
@@ -3291,6 +3292,11 @@ namespace trinity::game
                     snprintf(store.name, sizeof(store.name), "Storage #%u", stype);
             }
             store.haveSlots = StorageSlotsForType(stype, &store.defSlots, &store.maxSlots);
+            // Live bucket gauge: the game's own footer bakes the denominator at
+            // load and never re-renders it while the screen is open, so the mod
+            // carries the truth itself (bucket+0x12 used, +0x14 cap).
+            Read16(bucket + kOff_InvBucket_UsedSlots, &store.usedSlots);
+            Read16(bucket + kOff_InvBucket_MaxSlots, &store.bucketCap);
 
             for (uint16_t i = 0; i < scount; ++i)
             {
@@ -3439,7 +3445,7 @@ namespace trinity::game
         const Storage* s = StorageAt(st);
         if (!s || !s->haveSlots) return false;
         if (defaultSlots) *defaultSlots = s->defSlots;
-        if (maxSlots)     *maxSlots     = s->maxSlots;
+        if (maxSlots)     *maxSlots     = s->bucketCap; // LIVE bucket cap, not the table
         return true;
     }
 
@@ -3450,6 +3456,12 @@ namespace trinity::game
         int n = 0;
         for (const auto& g : s->groups) n += static_cast<int>(g.items.size());
         return n;
+    }
+
+    int Inventory::StorageUsedSlots(int st)
+    {
+        const Storage* s = StorageAt(st);
+        return s ? static_cast<int>(s->usedSlots) : 0;
     }
 
     int Inventory::CategoryCount(int st)
