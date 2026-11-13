@@ -81,6 +81,14 @@ namespace trinity::game
         // ownership to check here. Base greet/gift gains are 5/10/20, so a
         // small positive delta is the discriminator; everything else passes
         // through untouched.
+        // Set by ScaleTrustDelta on every accepted scale; Tick uses the age to
+        // decide whether the apply cave is genuinely on the gain path. True
+        // once the cave has EVER scaled - after that, cave silence for 8 s
+        // means the current gain type bypasses the thunk and the poll may
+        // take over without double-scaling risk for that type.
+        std::atomic<ULONGLONG> g_lastCaveHit{ 0 };
+        std::atomic<bool> g_pollSuperseded{ false };
+
         extern "C" __int64 ScaleTrustDelta(unsigned __int16 tag, __int64 delta)
         {
             const State& st = State::Get();
@@ -90,6 +98,8 @@ namespace trinity::game
             __int64 out = static_cast<__int64>(scaled + 0.5);
             if (out > kFriendly_Max) out = kFriendly_Max;
             if (out <= delta) return delta;
+            g_lastCaveHit.store(GetTickCount64(), std::memory_order_release);
+            g_pollSuperseded.store(true, std::memory_order_release);
             static ULONGLONG s_nextLog = 0;
             const ULONGLONG now = GetTickCount64();
             if (now >= s_nextLog)
@@ -999,7 +1009,35 @@ namespace trinity::game
         }
         if (st.maxTrust)
             __try { SweepMaxTrust(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        if (writerAuthoritative) return; // the gain-writer hook owns scaling
+
+        // Authority with an escape hatch. The apply cave scales the EVENT, the
+        // poll scales the LEDGER - exactly one may own a gain or it doubles.
+        // But a cave that never fires (a gain type that bypasses the patched
+        // thunk) would silence scaling forever, which is the "multiplier does
+        // nothing" symptom. Track cave activity: ScaleTrustDelta stamps
+        // g_lastCaveHit on every accepted scale. If a popup gain happened in
+        // the last seconds but the cave has been silent for >= 8 s, the cave
+        // is not on this gain's path - hand ownership to the poll until the
+        // cave next fires.
+        const ULONGLONG nowAuth = GetTickCount64();
+        const bool caveActive = g_applyTarget != nullptr &&
+            (nowAuth - g_lastCaveHit.load(std::memory_order_acquire)) < 8000;
+        const bool caveLive = g_applyTarget != nullptr;
+        if (caveLive && !caveActive && g_pollSuperseded)
+        {
+            // Cave present but idle -> poll takes over (it is idempotent per
+            // gain: s_last baselines the ledger, so only NEW gains scale).
+            static ULONGLONG s_lastPoll2 = 0;
+            if (nowAuth - s_lastPoll2 >= 120)
+            {
+                s_lastPoll2 = nowAuth;
+                __try { PollTrustMultiplier(st.trustMultVal); }
+                __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+            return;
+        }
+        if (writerAuthoritative && !caveLive) return; // ledger-writer hook owns scaling
+        if (caveActive) return; // the apply cave owns scaling and is alive
         static ULONGLONG s_lastPoll = 0;
         const ULONGLONG now = GetTickCount64();
         if (now - s_lastPoll < 120) return;
