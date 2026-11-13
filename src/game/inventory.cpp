@@ -3820,6 +3820,15 @@ namespace trinity::game
                                    ? static_cast<uint16_t>(targetCap - defSlots) : 0;
                     }
 
+                    // Capture BEFORE the skip test, not after: a bucket built
+                    // at load time already matches the target when the table
+                    // was stamped pre-load (menu toggle), so the old order
+                    // skipped it without ever recording its vanilla expansion
+                    // - and the restore pass then found nothing to restore,
+                    // leaving buckets (and the UI footer that reads their cap)
+                    // at 700 after toggle-off in-world.
+                    CaptureOrigExpandOnce(bucket, type);
+
                     // Already where we want it - skip, this is the steady state.
                     uint16_t cap = 0;
                     if (Read16(bucket + kOff_InvBucket_MaxSlots, &cap) &&
@@ -3828,12 +3837,6 @@ namespace trinity::game
                         any = true;
                         continue;
                     }
-
-                    // Capture BEFORE the first write. On a rebuild the fresh
-                    // bucket carries the save's true expansion again, and
-                    // hkSetExpandSlots refreshes the entry whenever the engine
-                    // re-stamps its own value.
-                    CaptureOrigExpandOnce(bucket, type);
                 }
                 else if (!FindOrigBucketCap(bucket, type, &expand))
                 {
@@ -3841,9 +3844,19 @@ namespace trinity::game
                 }
                 else
                 {
+                    // Restore drives the engine setter with the captured
+                    // expansion, then force-writes cap = restoredDef + expand.
+                    // StorageSlotsForType here reads the RESTORED table (the
+                    // table pass runs first in SetAllSlotSizes), so defSlots is
+                    // the vanilla default - exactly what the bucket cap must
+                    // return to. The old fallback computed defSlots from the
+                    // bucket's CURRENT (modded) cap, which reproduced 700 and
+                    // made toggle-off a no-op on the footer.
                     uint16_t maxS = 0;
                     if (!StorageSlotsForType(type, &defSlots, &maxS))
                     {
+                        // No table row: fall back to current-cap arithmetic,
+                        // but subtract the MOD delta, not reuse the cap.
                         uint16_t curCap = 0;
                         Read16(bucket + kOff_InvBucket_MaxSlots, &curCap);
                         defSlots = (curCap >= expand) ? static_cast<uint16_t>(curCap - expand) : 0;
