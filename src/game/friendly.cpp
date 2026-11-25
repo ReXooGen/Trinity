@@ -81,7 +81,7 @@ namespace trinity::game
         // ownership to check here. Base greet/gift gains are 5/10/20, so a
         // small positive delta is the discriminator; everything else passes
         // through untouched.
-        // Set by ScaleTrustDelta on every accepted scale; Tick uses the age to
+        // Set by ScaleTrustDeltaEx on every accepted scale; Tick uses the age to
         // decide whether the apply cave is genuinely on the gain path. True
         // once the cave has EVER scaled - after that, cave silence for 8 s
         // means the current gain type bypasses the thunk and the poll may
@@ -89,25 +89,43 @@ namespace trinity::game
         std::atomic<ULONGLONG> g_lastCaveHit{ 0 };
         std::atomic<bool> g_pollSuperseded{ false };
 
-        extern "C" __int64 ScaleTrustDelta(unsigned __int16 tag, __int64 delta)
+        // Called by the cave stub with the apply thunk's RAW arguments so the
+        // first sessions on a new title update can prove the ABI from the log
+        // instead of from a guess (2026-11-25: every log so far showed zero
+        // `apply tag=` lines while the cave was installed - i.e. the stub ran
+        // but the delta gate rejected every call; the raw values name why).
+        //   rcx = arg1, dx = arg2 (tag), r8 = arg3 (delta per offsets.h),
+        //   r9 = arg4, stack5 = [rsp+0x20] at thunk entry
+        extern "C" __int64 ScaleTrustDeltaEx(__int64 a1, unsigned __int16 tag, __int64 delta,
+                                             __int64 a4, __int64 stack5)
         {
             const State& st = State::Get();
-            if (!st.trustMult || st.trustMultVal <= 1.0f || delta <= 0 || delta > kFriendly_Max)
+            static ULONGLONG s_nextRawLog = 0;
+            const ULONGLONG now = GetTickCount64();
+            const bool multOn = st.trustMult && st.trustMultVal > 1.0f;
+            if (multOn && now >= s_nextRawLog)
+            {
+                s_nextRawLog = now + 1000;
+                LOG_INFO("friendly: apply-raw a1=%llx tag=0x%X r8=%lld r9=%llx [rsp+20]=%llx",
+                         static_cast<unsigned long long>(a1), static_cast<unsigned>(tag),
+                         static_cast<long long>(delta), static_cast<unsigned long long>(a4),
+                         static_cast<unsigned long long>(stack5));
+            }
+            if (!multOn || delta <= 0 || delta > kFriendly_Max)
                 return delta;
             const double scaled = static_cast<double>(delta) * static_cast<double>(st.trustMultVal);
             __int64 out = static_cast<__int64>(scaled + 0.5);
             if (out > kFriendly_Max) out = kFriendly_Max;
             if (out <= delta) return delta;
-            g_lastCaveHit.store(GetTickCount64(), std::memory_order_release);
+            g_lastCaveHit.store(now, std::memory_order_release);
             g_pollSuperseded.store(true, std::memory_order_release);
             static ULONGLONG s_nextLog = 0;
-            const ULONGLONG now = GetTickCount64();
             if (now >= s_nextLog)
             {
                 s_nextLog = now + 1000;
-                LOG_INFO("friendly: apply tag=0x%X delta=%lld -> %lld (x%.2f)",
-                         static_cast<unsigned>(tag), static_cast<long long>(delta),
-                         static_cast<long long>(out), st.trustMultVal);
+                LOG_OK("friendly: apply tag=0x%X delta=%lld -> %lld (x%.2f)",
+                       static_cast<unsigned>(tag), static_cast<long long>(delta),
+                       static_cast<long long>(out), st.trustMultVal);
             }
             return out;
         }
@@ -253,29 +271,46 @@ namespace trinity::game
 
         bool InstallApplyCave(uintptr_t applyAddr, uintptr_t tramp)
         {
-            // Stub: save volatile args, call ScaleTrustDelta, put the result in
-            // r8, restore, tail-jump. rsp is untouched at entry and exit.
-            // NOTE: r8 is deliberately NOT saved/restored - it carries the
-            // scaled delta on the way out. Saving it would clobber the result.
-            uint8_t stub[64] = {
+            // Stub: save volatile args, call ScaleTrustDeltaEx with the
+            // thunk's RAW arguments (rcx, dx, r8, r9, [rsp+0x20]), put the
+            // result back in r8, restore, tail-jump. rsp is exactly where
+            // the caller left it at entry and at exit.
+            // NOTE: r8 is deliberately NOT restored - it carries the scaled
+            // delta on the way out.
+            //
+            // Frame math at entry (rsp = E, return address at E, caller's
+            // first stack arg at E+0x08, arg5 at E+0x28):
+            //   5 pushes        -> rsp = E-0x28   [rcx@E-0x28, rdx@E-0x20,
+            //                                     r9@E-0x18, r10@E-0x10,
+            //                                     r11@E-0x08]
+            //   sub rsp,0x30    -> rsp = E-0x58   (0x58 % 16 == 8: aligned
+            //                                     for a call, shadow 0x20)
+            //   stack5 = [E+0x28] = [rsp+0x80]
+            //   a1     = [E+0x08] = [rsp+0x60]
+            //   a4     = [rsp+0x18] (the pushed original r9)
+            uint8_t stub[96] = {
                 0x51, 0x52,                                     // push rcx, rdx
                 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,             // push r9,r10,r11
-                0x48, 0x83, 0xEC, 0x28,                         // sub rsp,28h
-                0x0F, 0xB7, 0xCA,                               // movzx ecx, dx
-                0x4C, 0x89, 0xC2,                               // mov rdx, r8
+                0x48, 0x83, 0xEC, 0x30,                         // sub rsp,30h
+                0x4C, 0x8B, 0x94, 0x24, 0x80, 0x00, 0x00, 0x00, // mov r10,[rsp+80h]  (stack5)
+                0x4C, 0x89, 0x54, 0x24, 0x20,                   // mov [rsp+20h],r10  (arg5)
+                0x48, 0x8B, 0x8C, 0x24, 0x60, 0x00, 0x00, 0x00, // mov rcx,[rsp+60h]  (a1)
+                0x0F, 0xB7, 0xD2,                               // movzx edx,dx       (tag)
+                0x4C, 0x8B, 0x8C, 0x24, 0x18, 0x00, 0x00, 0x00, // mov r9,[rsp+18h]   (a4)
                 0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<fn>
                 0xFF, 0xD0,                                     // call rax
-                0x49, 0x89, 0xC0,                               // mov r8, rax   (result)
-                0x48, 0x83, 0xC4, 0x28,                         // add rsp,28h
+                0x49, 0x89, 0xC0,                               // mov r8, rax       (result)
+                0x48, 0x83, 0xC4, 0x30,                         // add rsp,30h
                 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59,             // pop r11,r10,r9
                 0x5A, 0x59,                                     // pop rdx, rcx
                 0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<tramp>
                 0xFF, 0xE0                                      // jmp rax
             };
-            const uint64_t fnAddr = reinterpret_cast<uint64_t>(&ScaleTrustDelta);
+            const uint64_t fnAddr = reinterpret_cast<uint64_t>(&ScaleTrustDeltaEx);
             const uint64_t jmpAddr = static_cast<uint64_t>(tramp);
-            std::memcpy(stub + 0x14, &fnAddr, 8);
-            std::memcpy(stub + 0x2F, &jmpAddr, 8);
+            std::memcpy(stub + 0x2E, &fnAddr, 8);    // movabs rax,<fn>   @ +0x2C, imm @ +0x2E (capstone-verified)
+            std::memcpy(stub + 0x49, &jmpAddr, 8);   // movabs rax,<tramp> @ +0x47, imm @ +0x49
+            static_assert(sizeof(stub) >= 0x53, "trust apply stub overflows its buffer");
 
             // The 5-byte jmp back to the patch site is a rel32, so the cave
             // must sit within +-2 GB of the patch site. Walk REAL free holes
@@ -777,8 +812,12 @@ namespace trinity::game
         // Do not re-add a detour here without a prologue-aware install.
         // (An earlier attempt also wrote record +0x20/+0x28; those are pointers on
         // the 3460 record - a second, independent bug, now gone with the hook.)
-
-        void PollTrustMultiplier(float mult)
+        // observeOnly: the apply cave has proven it scales gains (it stamped
+        // g_pollSuperseded), so the poll must NOT write - it only keeps the
+        // per-key baselines in step with the ledger. Otherwise a gain the cave
+        // already multiplied would be read as a fresh gain and multiplied a
+        // second time once the cave's 8 s activity window closes.
+        void PollTrustMultiplier(float mult, bool observeOnly)
         {
             static std::unordered_map<uint64_t, int64_t> s_last;
             static std::unordered_map<uint64_t, ULONGLONG> s_nextWrite;
@@ -794,68 +833,46 @@ namespace trinity::game
                 int64_t value = 0;
                 if (!Read64(valueAddr, reinterpret_cast<uint64_t*>(&value)) || value < 0 || value > kFriendly_Max)
                     return;
-                if (!g_trustSeeded)
+                if (!g_trustSeeded || observeOnly)
                 {
                     s_last[key] = value;
                     return;
                 }
                 const auto seen = s_last.find(key);
-                if (seen == s_last.end())
+                // Baseline: 0 for a relationship first seen after seeding (a
+                // greet/gift APPENDS a new record already carrying the base
+                // gain - live-verified on PE 3446, 0 -> 5/10 between two 120 ms
+                // passes), else the last value this poll observed. A maxed 100
+                // seen for the first time computes target=100 and is skipped by
+                // the target==value guard below, so late discoveries are no-ops.
+                const int64_t base = (seen == s_last.end()) ? 0 : seen->second;
+                if (value <= base)
                 {
-                    // Live-verified on PE 3446 (2026-11-01 session): a greet/gift
-                    // APPENDS a brand-new record already carrying the base gain
-                    // (0 -> 5/10 between two 120 ms passes; watched externally via
-                    // RPM, entries 409/410 of the client component). First sight of
-                    // a new key therefore IS the gain event - seed it AND scale it.
-                    // Old relationships discovered later are no-ops: a maxed 100
-                    // computes target=100 and the target==value guard skips it.
-                    s_last[key] = value;
-                    if (value <= 0) return;
-                    const int64_t gain = value;
-                    // No per-step clamp: a 100x multiplier on a +5 gift must land
-                    // on the relationship cap, not on an arbitrary 20. The game's
-                    // own ceiling (kFriendly_Max) is the only bound that matters,
-                    // and it is also what the Max Trust sweep writes.
-                    const int64_t scaled = static_cast<int64_t>(static_cast<double>(gain) * mult + 0.5);
-                    const int64_t target = (std::min)((std::max)(gain, scaled), kFriendly_Max);
-                    if (target == value) return;
-                    const auto throttle = s_nextWrite.find(key);
-                    if (throttle != s_nextWrite.end() && now < throttle->second) return;
-                    s_nextWrite[key] = now + 2000;
-                    uint64_t serverHit = 0;
-                    ForEachTrust(server, [&](uint64_t serverKey, uintptr_t serverValue)
-                    {
-                        if (serverKey == key)
-                        {
-                            Write64(serverValue, static_cast<uint64_t>(target));
-                            serverHit = serverValue;
-                        }
-                    });
-                    if (core::TickMetrics::enabled.load(std::memory_order_acquire))
-                        LOG_INFO("friendly: scale(new) key=%llu gain=%lld mult=%.2f target=%lld client=%llx server=%llx",
-                             static_cast<unsigned long long>(key), static_cast<long long>(gain),
-                             mult, static_cast<long long>(target),
-                             static_cast<unsigned long long>(valueAddr),
-                             static_cast<unsigned long long>(serverHit));
-                    Write64(valueAddr, static_cast<uint64_t>(target));
-                    return;
-                }
-                if (value <= seen->second)
-                {
+                    // Steady, or the game lowered it. Never scale a drop.
                     s_last[key] = value;
                     return;
                 }
-                const int64_t gain = value - seen->second;
+                const int64_t gain = value - base;
+                // No per-step clamp: a 100x multiplier on a +5 gift must land
+                // on the relationship cap, not on an arbitrary 20. The game's
+                // own ceiling (kFriendly_Max) is the only bound that matters,
+                // and it is also what the Max Trust sweep writes.
                 const int64_t scaled = static_cast<int64_t>(static_cast<double>(gain) * mult + 0.5);
-                int64_t target = (std::min)(seen->second + (std::max)(gain, scaled), kFriendly_Max);
-                s_last[key] = target;
-                if (target == value) return;
+                const int64_t target = (std::min)(base + (std::max)(gain, scaled), kFriendly_Max);
+                if (target == value)
+                {
+                    s_last[key] = value;
+                    return;
+                }
+                // The throttle guards the game's reconcile window. While it is
+                // closed the gain is NOT consumed: s_last keeps the old baseline
+                // so the next open window still sees the whole delta. (The old
+                // code advanced s_last first, which silently dropped every gain
+                // that arrived inside the window - the "needed two greets"
+                // symptom: greet 1's write was eaten, greet 2 landed.)
                 const auto throttle = s_nextWrite.find(key);
                 if (throttle != s_nextWrite.end() && now < throttle->second)
-                {
-                    // Too soon - fold this gain into the next write window.
                     return;
-                }
                 s_nextWrite[key] = now + 2000;
                 uint64_t serverHit = 0;
                 ForEachTrust(server, [&](uint64_t serverKey, uintptr_t serverValue)
@@ -866,16 +883,17 @@ namespace trinity::game
                         serverHit = serverValue;
                     }
                 });
-                // Scale trace: proves whether the scaled write happened and on
-                // which realm. serverHit==0 means client-only - the same wound
-                // add-item has, where the server reconcile wipes the gain.
-                if (core::TickMetrics::enabled.load(std::memory_order_acquire))
-                    LOG_INFO("friendly: scale key=%llu base=%lld gain=%lld mult=%.2f target=%lld client=%llx server=%llx",
-                         static_cast<unsigned long long>(key), static_cast<long long>(seen->second),
-                         static_cast<long long>(gain), mult, static_cast<long long>(target),
-                         static_cast<unsigned long long>(valueAddr),
-                         static_cast<unsigned long long>(serverHit));
+                // Scale trace - always on (rate-limited): proves the scaled
+                // write happened and on which realm. serverHit==0 means
+                // client-only, i.e. the server reconcile can wipe the gain.
+                LOG_INFO("friendly: scale%s key=%llu base=%lld gain=%lld mult=%.2f target=%lld client=%llx server=%llx",
+                     (seen == s_last.end()) ? "(new)" : "",
+                     static_cast<unsigned long long>(key), static_cast<long long>(base),
+                     static_cast<long long>(gain), mult, static_cast<long long>(target),
+                     static_cast<unsigned long long>(valueAddr),
+                     static_cast<unsigned long long>(serverHit));
                 Write64(valueAddr, static_cast<uint64_t>(target));
+                s_last[key] = target;
             });
             if (walked == 0)
             {
@@ -1010,39 +1028,24 @@ namespace trinity::game
         if (st.maxTrust)
             __try { SweepMaxTrust(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 
-        // Authority with an escape hatch. The apply cave scales the EVENT, the
+        // Authority. The apply cave scales the EVENT (popup + ledger), the
         // poll scales the LEDGER - exactly one may own a gain or it doubles.
-        // But a cave that never fires (a gain type that bypasses the patched
-        // thunk) would silence scaling forever, which is the "multiplier does
-        // nothing" symptom. Track cave activity: ScaleTrustDelta stamps
-        // g_lastCaveHit on every accepted scale. If a popup gain happened in
-        // the last seconds but the cave has been silent for >= 8 s, the cave
-        // is not on this gain's path - hand ownership to the poll until the
-        // cave next fires.
-        const ULONGLONG nowAuth = GetTickCount64();
-        const bool caveActive = g_applyTarget != nullptr &&
-            (nowAuth - g_lastCaveHit.load(std::memory_order_acquire)) < 8000;
+        // Until the cave has accepted its first gain (g_pollSuperseded) there
+        // is no proof it is on this build's gain path, so the poll stays the
+        // scaler. Once the cave has fired, the poll drops to observe-only:
+        // it keeps s_last honest (so a later gain is measured from the true
+        // baseline) and never writes. The earlier idle-window hand-back
+        // ("cave silent for 8 s -> poll writes") was a double-scale trap: the
+        // cave fires per EVENT, not continuously, so "silent" is its normal
+        // state between gains.
         const bool caveLive = g_applyTarget != nullptr;
-        if (caveLive && !caveActive && g_pollSuperseded)
-        {
-            // Cave present but idle -> poll takes over (it is idempotent per
-            // gain: s_last baselines the ledger, so only NEW gains scale).
-            static ULONGLONG s_lastPoll2 = 0;
-            if (nowAuth - s_lastPoll2 >= 120)
-            {
-                s_lastPoll2 = nowAuth;
-                __try { PollTrustMultiplier(st.trustMultVal); }
-                __except (EXCEPTION_EXECUTE_HANDLER) {}
-            }
-            return;
-        }
+        const bool pollObserveOnly = caveLive && g_pollSuperseded.load(std::memory_order_acquire);
         if (writerAuthoritative && !caveLive) return; // ledger-writer hook owns scaling
-        if (caveActive) return; // the apply cave owns scaling and is alive
         static ULONGLONG s_lastPoll = 0;
         const ULONGLONG now = GetTickCount64();
         if (now - s_lastPoll < 120) return;
         s_lastPoll = now;
-        __try { PollTrustMultiplier(st.trustMultVal); }
+        __try { PollTrustMultiplier(st.trustMultVal, pollObserveOnly); }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 

@@ -2103,8 +2103,14 @@ namespace trinity::gui
                           LOC("Sets every storage's slot count up to 700 safely directly in RAM.")))
         {
             changed = true;
-            // Apply immediately - no 1s tick wait. Live, no save reload.
-            game::Inventory::SetAllSlotSizes(st.invSlotSize != 0, st.invSlotSizeVal);
+            // Do NOT apply here: the menu renders on the swapchain thread and
+            // the bucket pass may reallocate an engine slot array (game-thread
+            // only). Stamp the TABLE half now - a plain u16 write that the next
+            // save load reads - and let Inventory::Tick apply the buckets on
+            // its very next frame (still realtime: no save reload needed).
+            if (st.invSlotSize)
+                game::Inventory::StampSlotTableForLoad(st.invSlotSizeVal);
+            game::Inventory::RequestSlotApply();
         }
         if (ui::Toggle(LOC("Max Stack Size"), &st.invStackSize,
                        LOC("Enables universal stack limits and automatically merges all duplicate items into 1 slot.")))

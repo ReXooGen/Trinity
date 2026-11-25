@@ -248,6 +248,11 @@ namespace trinity::game
         int64_t g_stackAppliedVal = 0;
         bool    g_slotApplied     = false;
         int     g_slotAppliedVal  = 0;
+        // Set by the UI thread when Slot Size is toggled; consumed by Tick on
+        // the GAME thread. The bucket half of SetAllSlotSizes may now grow a
+        // slot array through the engine's reallocator, which must never run on
+        // the render thread (see GrowSlotArray).
+        std::atomic<bool> g_slotDirty{ false };
 
         // Transaction guard: set while the engine's commit function is active.
         // All periodic container writes (RepairUsedSlots, SetAllSlotSizes, etc.)
@@ -2607,6 +2612,108 @@ namespace trinity::game
             return 0;
         }
 
+        // ---- Slot-array growth -------------------------------------------------
+        // The storage's slot rows live in a vector INSIDE the bucket:
+        //   bucket+0x00 data ptr, +0x08 size (u16 rows constructed),
+        //   +0x0C capacity (u32). The insert planner's full-check is
+        //     needed + used > min(cap, size)
+        // so raising the cap alone leaves the EFFECTIVE limit at the array
+        // size (live 2.04.08: cap=700, size=200, "inventory full" at 200).
+        // The engine's own vector reallocator (kSig_InvSlotArrayRealloc)
+        // is (vector*, newCapacity): allocates N * stride, move-constructs
+        // every existing row into the new block, destroys the old ones,
+        // then stores data ptr + capacity. It does NOT touch size. An
+        // empty row is the engine's own pattern: typeId 0xFFFF, the rest
+        // zero (verified live on rows 150/198/199). Growing therefore is:
+        //   realloc(cap) -> stamp rows [size, cap) empty -> size = cap.
+        //
+        // GAME THREAD ONLY. The reallocator runs inside the game's allocator
+        // with no lock of its own. A 2026-11-25 experiment invoked it from a
+        // CreateRemoteThread stub while the game was mid-frame: the allocator
+        // freed the old block under the render thread, process died with
+        // C0000005 at +0x131F3D87 in a one-frame stack (thread 32684, not
+        // the game thread 40464). Every caller below runs from Tick or a
+        // hooked game call - never from a worker or an external thread.
+        using SlotArrayRealloc_t = void*(__fastcall*)(void* vector, uint32_t newCapacity);
+        SlotArrayRealloc_t oSlotArrayRealloc = nullptr;
+
+        SlotArrayRealloc_t ResolveSlotArrayRealloc()
+        {
+            if (oSlotArrayRealloc) return oSlotArrayRealloc;
+            // The unique anchor sits at +0x47 of the function (imul ecx,
+            // count, 0xC8 after mov r12d,0x1FE) - walk back to the entry.
+            const uintptr_t hit = mem::FindPattern(kSig_InvSlotArrayRealloc);
+            if (!hit || mem::CountMatches(kSig_InvSlotArrayRealloc) != 1) return nullptr;
+            const uintptr_t fn = hit - kOff_InvSlotArrayRealloc_AnchorIn;
+            uint8_t prologue[8] = {};
+            // Entry must look like the 4-register rsp-relative spill prologue
+            // (mov [rsp+8],rbx ; mov [rsp+10h],rbp ...). Refuse anything else.
+            if (!mem::ReadBytes(fn, prologue, sizeof(prologue)) ||
+                prologue[0] != 0x48 || prologue[1] != 0x89 || prologue[2] != 0x5C ||
+                prologue[3] != 0x24 || prologue[4] != 0x08 || prologue[5] != 0x48 ||
+                prologue[6] != 0x89 || prologue[7] != 0x6C)
+                return nullptr;
+            oSlotArrayRealloc = reinterpret_cast<SlotArrayRealloc_t>(fn);
+            LOG_OK("inventory: slot-array realloc resolved @ 0x%p (anchor +0x%x)",
+                   reinterpret_cast<void*>(fn), static_cast<unsigned>(kOff_InvSlotArrayRealloc_AnchorIn));
+            return oSlotArrayRealloc;
+        }
+
+        // Grow one bucket's slot vector so size >= want. Returns true when the
+        // array was grown (or already large enough). Never shrinks.
+        bool GrowSlotArray(uintptr_t bucket, uint32_t want)
+        {
+            if (bucket < kMinPointer || want == 0 || want > 4096) return false;
+            uintptr_t data = 0;
+            uint16_t  size = 0;
+            uint32_t  capacity = 0;
+            if (!ReadPtr(bucket + kOff_InvBucket_Slots, &data) || data < kMinPointer) return false;
+            if (!Read16(bucket + kOff_InvBucket_Count, &size)) return false;
+            if (!Read32(bucket + 0x0C, &capacity)) return false;
+            if (size >= want) return true;
+
+            const SlotArrayRealloc_t reallocFn = ResolveSlotArrayRealloc();
+            if (!reallocFn)
+            {
+                static ULONGLONG s_lastReallocWarn = 0;
+                const ULONGLONG now = GetTickCount64();
+                if (now - s_lastReallocWarn > 30000)
+                {
+                    s_lastReallocWarn = now;
+                    LOG_WARN("inventory: slot-array realloc not resolved - effective cap stays at the array size (%u).",
+                             static_cast<unsigned>(size));
+                }
+                return false;
+            }
+
+            // Re-read after the call: the engine moves the block.
+            __try
+            {
+                reallocFn(reinterpret_cast<void*>(bucket), want);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+            if (!ReadPtr(bucket + kOff_InvBucket_Slots, &data) || data < kMinPointer) return false;
+            if (!Read32(bucket + 0x0C, &capacity) || capacity < want) return false;
+
+            const uintptr_t stride = SlotStride();
+            for (uint32_t i = size; i < want; ++i)
+            {
+                const uintptr_t row = data + static_cast<uintptr_t>(i) * stride;
+                // Empty row, the engine's own bytes (live dump of native
+                // empty rows 198-199: nine 0xFF then zeros): +0x00 = FF x8
+                // and typeId at +0x08 = 0xFFFF (NOT 0x00FF - the typeId is a
+                // full u16 and the push path compares it against 0xFFFF).
+                for (uintptr_t o = 0; o < stride; o += 8)
+                {
+                    const uint64_t v = (o == 0) ? 0xFFFFFFFFFFFFFFFFull
+                                    : (o == 8) ? 0x000000000000FFFFull : 0ull;
+                    if (!Write64(row + o, v)) return false;
+                }
+            }
+            Write16(bucket + kOff_InvBucket_Count, static_cast<uint16_t>(want));
+            return true;
+        }
+
         // Shared post-call bookkeeping for both setter detours: after ANY
         // engine (re-)stamp of a bucket's expansion, re-apply the Slot Size
         // override for that type (or keep the fallback self-consistent when
@@ -3841,11 +3948,16 @@ namespace trinity::game
                     // at 700 after toggle-off in-world.
                     CaptureOrigExpandOnce(bucket, type);
 
-                    // Already where we want it - skip, this is the steady state.
+                    // Already at the cap - but the slot ARRAY may still be
+                    // shorter than it (a bucket built pre-stamped from the
+                    // table, or one the engine re-stamped). The planner scans
+                    // min(cap, size), so grow the array here too or the
+                    // raised cap stays cosmetic.
                     uint16_t cap = 0;
                     if (Read16(bucket + kOff_InvBucket_MaxSlots, &cap) &&
                         cap == static_cast<uint16_t>(defSlots + expand))
                     {
+                        GrowSlotArray(bucket, cap);
                         any = true;
                         continue;
                     }
@@ -3886,7 +3998,9 @@ namespace trinity::game
                 Write16(bucket + kOff_InvBucket_ExpandSlots, expand);
                 Write16(bucket + kOff_InvBucket_DeltaRaw, expand);
                 Write16(bucket + kOff_InvBucket_DeltaClamped, expand);
-                Write16(bucket + kOff_InvBucket_MaxSlots, static_cast<uint16_t>(defSlots + expand));
+                const uint16_t finalCap = static_cast<uint16_t>(defSlots + expand);
+                Write16(bucket + kOff_InvBucket_MaxSlots, finalCap);
+                if (enable) GrowSlotArray(bucket, finalCap); // keep the array >= cap
                 any = true;
                 if (type == 1)
                     LOG("inventory: slot cap type1 -> cap=%u (engineSetter=%d err=%d holder=%p)",
@@ -3994,6 +4108,25 @@ namespace trinity::game
             LeaveCriticalSection(&g_capLock);
         }
         return any;
+    }
+
+    // TABLE half only - plain u16 writes into the InventoryInfo rows, safe from
+    // any thread (the menu calls it from the render thread). The next save load
+    // builds its buckets from these rows.
+    void Inventory::StampSlotTableForLoad(int value)
+    {
+        if (value < 1) value = 1;
+        if (value > 700) value = 700;
+        __try { SetAllTableMaxSlots(true, static_cast<uint16_t>(value)); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
+    // Raises the request Inventory::Tick consumes on the game thread. The
+    // bucket pass may reallocate an engine slot array, which must never run
+    // on the render thread.
+    void Inventory::RequestSlotApply()
+    {
+        g_slotDirty.store(true, std::memory_order_release);
     }
 
     namespace
@@ -4221,6 +4354,19 @@ namespace trinity::game
             // already stamped, or the UI renders the vanilla denominator until
             // the next save reload (live: toggle at 06:34, load 07:00, UI still
             // 50; reload 07:02, UI 700 - table was 700 the whole time).
+            // Consume a UI toggle request first, immediately: the toggle only
+            // raises g_slotDirty (render thread), the apply itself happens here.
+            if (g_slotDirty.exchange(false, std::memory_order_acq_rel) &&
+                !g_commitActive.load(std::memory_order_acquire))
+            {
+                static ULONGLONG s_lastSlotTick = 0;
+                s_lastSlotTick = GetTickCount64();
+                if (Inventory::SetAllSlotSizes(st.invSlotSize != 0, st.invSlotSizeVal))
+                {
+                    g_slotApplied    = (st.invSlotSize != 0);
+                    g_slotAppliedVal = st.invSlotSizeVal;
+                }
+            }
             if (st.invSlotSize && !g_commitActive.load(std::memory_order_acquire))
             {
                 static ULONGLONG s_lastSlotTick = 0;

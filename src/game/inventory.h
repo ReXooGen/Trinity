@@ -316,6 +316,11 @@ namespace trinity::game
         // anything permanently stomped.
         static bool SetAllMaxStackSizes(bool enable, int64_t value);
         static bool SetAllSlotSizes(bool enable, int value);
+        // Slot Size from the UI thread: stamp the table (plain u16 writes) and
+        // raise a request that Inventory::Tick applies to the live buckets on
+        // the game thread (the bucket pass may grow a slot array).
+        static void StampSlotTableForLoad(int value);
+        static void RequestSlotApply();
 
         // No Bounty: zero every WantedInfo row's _increasePrice and TribeInfo's _wantedCrimeType
         // so crimes do not accumulate bounties or trigger wanted aggression. Session-only.

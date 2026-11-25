@@ -748,6 +748,23 @@ namespace trinity::game
     inline constexpr const char* kSig_InvSetExpandSlots_Bad20202 =
         "48 89 5C 24 ?? 56 48 83 EC 20 48 8B 41 48 48 8B F2 48 8B D9";
 
+    // The slot-row vector's REALLOCATOR (found live on 2.04.08, PE 1.0.0.3576;
+    // entry 0x1404DCB20 on that image): void (vector* v, uint32 newCapacity).
+    // Allocates newCapacity * slotStride, move-constructs every existing row
+    // into the new block, destroys the old block, stores data ptr (+0x00) and
+    // capacity (+0x0C). It never touches size (+0x08) - the push path bumps
+    // that itself after placing the item. Used by GrowSlotArray so a raised
+    // slot cap also grows the array the insert planner scans
+    // (needed + used > min(cap, size) is the planner's full-check).
+    // Anchor = the body window `mov r12d,1FEh ; imul ecx,r15d,0C8h ; add
+    // r12,[rax]` (unique image-wide); the function entry is kOff_...AnchorIn
+    // bytes before it.
+    inline constexpr const char* kSig_InvSlotArrayRealloc =
+        "41 BC FE 01 00 00 41 69 CF C8 00 00 00 4C 03 20";
+    inline constexpr uintptr_t kOff_InvSlotArrayRealloc_AnchorIn = 0x47;
+    // slot vector capacity (u32) lives right after the u16 size at +0x08.
+    inline constexpr uintptr_t kOff_InvBucket_Capacity  = 0x0C; // u32
+
     // The FREE-SPACE GATE (IDB sub_1CE8F40) - the check that actually throws
     // "inventory full" on a world pickup, BEFORE the insert planner runs:
     // the server-side give-items transaction (sub_2566C90) calls
