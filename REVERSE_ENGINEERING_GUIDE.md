@@ -1,10 +1,13 @@
 # Trinity architecture and reverse-engineering guide
 > **Target Game**: Crimson Desert (BlackSpace Engine)  
-> **Current mod**: v1.4.3 (vTweak by Lian), updated 2026-11-01 through the TU 2.04.02 live-validation pass.
+> **Current mod**: v1.4.4 (vTweak by Lian), updated 2026-12-13 for TU **2.07.01** (PE **1.0.0.4014**, Steam build 27311695).
 >
-> **Current evidence target**: **TU 2.04.02**, PE **1.0.0.3446**, preferred base **0x140000000**. Earlier targets (TU 2.02.00 / PE 1.0.0.2850, timestamp 0x6AA22ABB) remain documented below and in the offset reference as version-specific history. Legacy branches are implementation history, not universal compatibility certification.
+> **Evidence boundary:** recovered native contracts are integrated; five focused fixture suites, actual-version checks and mapped production-metadata resolvers pass. No new4014 artifact has been run in game. The single [compatibility matrix](TU200_RE_NOTES.md#13-tu-20701-pe-1004014--contract-matrix) records contracts, disabled paths and verification links without turning local proof into a gameplay guarantee.
+> **Historical chapters:** older examples below retain their named target. Modern row keys, equipment constructor identities and native ABIs must use the4014 contracts, not an older struct offset or signature fallback.
 >
-> **2.04 revision context**: signature re-derivations for this target were contributed by **lucasfelipe24** (PR #2, authored against PE 3460; the `>= 3400` gate admits 3446), then live-validated and repaired by **ReXooGen / Lian** in game on 3446. See [TU200_RE_NOTES.md § 11](TU200_RE_NOTES.md) for the validation table. Fork research by **patoangolano** (TU 2.03.02) supplied the swapchain-recreation crash fix.
+> Earlier targets remain documented below as version-specific history: TU 2.04.02 / PE 1.0.0.3446 (the last completed live-validation pass, [TU200_RE_NOTES.md § 11](TU200_RE_NOTES.md)) and TU 2.02.00 / PE 1.0.0.2850 (timestamp 0x6AA22ABB). Legacy branches are implementation history, not universal compatibility certification.
+>
+> **2.04 attribution (historical)**: signature re-derivations for 3446 were contributed by **lucasfelipe24** (PR #2, authored against PE 3460; the `>= 3400` gate admits 3446), then live-validated and repaired by **ReXooGen / Lian** in game on 3446. Fork research by **patoangolano** (TU 2.03.02) supplied the swapchain-recreation crash fix.
 >
 > **Author / Reference**: Lian
 
@@ -31,7 +34,7 @@ Use [the offset reference](README_TU200_OFFSETS.md) for field widths and [the in
 ## 1. Engine Architecture & Execution Environment
 
 Crimson Desert is built upon Pearl Abyss's proprietary next-generation **BlackSpace Engine**. Unlike standard Unreal or Unity titles:
-* **Object model**: The engine has custom owners, descriptors, and component graphs. Equipment components also expose **MSVC x64 RTTI**; current validators require exact Client/Server/Common equipment class names and primary Complete Object Locator data.
+* **Object model**: custom owners, descriptors and component graphs. Older equipment classes expose MSVC x64 RTTI; the4014 Client/Server/Common classes are COL-free and are identified through exact constructor-written vtables, shared native members and owner backlinks. Pointer-array shape is not class identity.
 * **DirectX 12 Hooking & Compositing**: Trinity hooks the swapchain creation (`CreateSwapChainForHwnd`) and `Present` dispatcher in `dxgi.dll`, allowing ImGui overlays to composite cleanly before Frame Generation / DLSS 3 frame interpolation.
 * **Work scheduling**: UI reads use snapshots; refinement/socket/dye requests run through the game-thread pump. Scans are bounded and selected profile I/O uses value-only workers. Some older inventory/bulk/direct-swap paths still execute inline. Thread separation reduces contention but does not guarantee zero stuttering.
 
@@ -62,18 +65,20 @@ The engine determines which realm a thread is operating on via a flag in Thread 
 inline constexpr uintptr_t kOff_Teb_TlsPointer = 0x58;  // TEB.ThreadLocalStoragePointer
 inline constexpr uintptr_t kTls_RealmFlag_TU201 = 509;  // u8: 0 = Client, 1 = Server (TU 2.01+ / PE rev >= 2760, 0x1FD)
 inline constexpr uintptr_t kTls_RealmFlag       = 498;  // u8: 0 = Client, 1 = Server (TU 2.00 and earlier, 0x1F2)
-// TU 2.04 (PE 3446): 0x1EB selects the client/server GLOBALS, 0x1FE the matching ALLOCATOR.
-inline constexpr uintptr_t kTls_RealmGlobals_TU204 = 0x1EB; // live values are NOT boolean: 0x11/0x4F/0x50/0x10 seen
-inline constexpr uintptr_t kTls_RealmHeap_TU204    = 0x1FE; // 0 = client, server observed nonzero
+// TU 2.04: separate globals/allocator selectors. TU 2.07.01 moves both.
+inline constexpr uintptr_t kTls_RealmGlobals_TU204 = 0x1EB;
+inline constexpr uintptr_t kTls_RealmHeap_TU204    = 0x1FE;
+inline constexpr uintptr_t kTls_RealmGlobals_TU207 = 0x1FB;
+inline constexpr uintptr_t kTls_RealmHeap_TU207    = 0x20E;
 ```
 
 > [!IMPORTANT]
 > **The Dual-Realm Write Rule**:
-> Resolve and validate **distinct objects for each realm**. Toggling TLS does not turn a server component into a client renderer. Writes are sequential, can partially succeed, and are not an atomic save transaction. Visual native calls require client RTTI/render state; allocation-capable native writes must execute in the appropriate realm with the previous TLS value restored.
+> Resolve and validate **distinct objects for each realm**. Toggling TLS does not turn a server component into a client renderer. Writes are sequential, can partially succeed, and are not an atomic save transaction. Native allocation and rendering require the correct realm and current object identity.
 >
-> **TU 2.04 semantics (live-verified)**: the engine's own insert-plan code selects between two rip-relative globals via `cmp byte [tls0+0x1EB], 0` + `cmovne` — **any nonzero value selects the server global set**, so writing 0/1 remains valid even though the engine's resting values are bitmasks like 0x11. Both bytes must be flipped together through `Inventory::WriteRealmFlagsImpl`; a single-byte flip leaves the allocator on the wrong realm.
+> `Inventory::SwitchRealm(value, previous)` snapshots the globals and heap selector bytes **independently** before switching. A partial switch rolls back; `RestoreRealm(previous)` attempts both exact originals even if one restore fails. Do not restore both from one saved heap byte or reintroduce `WriteRealmFlags`.
 
-`Inventory::RealmFlagAddress` obtains the calling thread's TEB via `NtQueryInformationThread`, then reads the TLS pointer chain. It probes the current and legacy flag locations and requires a boolean value. `DyeRealmGuard` restores the prior byte. A read of `gs:[0x58]` is not itself the final realm-byte address.
+The calling thread's TEB is obtained through `NtQueryInformationThread`, followed by its TLS pointer chain. The realm helper uses guarded low-address access rather than the game-heap pointer floor. Native SEH leaves restore state in `__finally`; the existing dye guard wraps leaves that contain their own native faults. Legacy nonboolean TLS observations do not authorize guessing a new layout.
 
 ---
 
@@ -106,7 +111,7 @@ bool ReadPtr(uintptr_t addr, uintptr_t* out)
 ### C. Native lifetime and identity checks
 
 - Equipment heap pointers use the stricter `IsEquipmentPointer` floor (`0x100000000`). Neither pointer floor nor `VirtualQuery` proves ownership.
-- Equipment requires RTTI + owner backlink + the current native table descriptor. Cache only immutable module class information, not permission to reuse heap objects.
+- Equipment requires exact per-build class metadata, owner backlink and native table descriptor: older primary-COL RTTI or the complete4014 constructor profile. Cache module classification, never permission to reuse heap objects.
 - Snapshot rows contain copied display values. An edit must rediscover and compare world, selection, type, instance, component, owner, and table/entry identity before writing.
 - Inventory traversal checks holder/bucket/slot allocation and mutation epoch. Completed scan evidence is invalidated by churn.
 - Expected SEH failures can still be expensive; avoid turning failed discovery into repeated per-frame exceptions.
@@ -176,7 +181,7 @@ Use the round-trip to establish a particular owner/possessor relationship, then 
 ### Protagonists, mounts, and client replicas
 
 - **TU 2.02 owner+0x50 is an entity ID**, not Kliff/Damiane/Oongka numbering. Primary identity paths gate the older party-index interpretation to revision <2800.
-- `Inventory::IdentifyCharacterFromComp` uses native equipment plus known item IDs and key/name fallbacks. It must not identify an object by consulting the very Player cache it populates. A changed outfit can leave identity unknown; unknown must not silently become Kliff.
+- On4014, `Inventory::IdentifyCharacterFromComp` follows the native owner/status CharacterInfo row and resolves exact authored protagonist names through the published CharacterInfo map. The row's numeric key is not a gear ID, localized name or raw name hash. Older gear-based branches remain version-specific; unknown never defaults to Kliff.
 - `Player::GetControlledOwner` is separate from indexed party owners/actors. Shared-possessor humanoid bodies may still need stat upkeep without a successful equipment-derived character index.
 - Mount discovery requires native descriptor tag 5, a validated equipment table, and positive-instance gear. Local mount tags 0–4 map to Chamfron, Horse Armor, Saddle, Stirrups, Horseshoes.
 - Client stat and dye discovery use the native registry: root+0x38 → registry+8 → map, 0x100-byte buckets with at most 31 key/index pairs. A positive cache retains the actual pair/node/owner binding and rechecks it. The registry is not a guessed mapping from party index to entity key.
@@ -260,17 +265,21 @@ uintptr_t GetSlotStride()
 }
 ```
 
-### Bucket Type & Slot-Expansion Setter on TU 2.00+
-Since TU 2.00.00 (PE rev >= 2625) `GetItemDefBucketTypeOffset()` returns `0x428` (confirmed from `InvHolderInsert` / `InvCommitPlacement` binary audits). The engine's own slot-expansion setter kept its 5-arg prototype `f(holder, int* outErr, void* unused, u16 bucketType, u16 count)` through TU 2.01, then **TU 2.02 dropped the dead 3rd pointer arg**: `f(holder, int* outErr, u16 bucketType, u16 count)` — bucketType arrives in `r8` and count in `r9`. The detour prototype must match the target convention or MinHook's trampoline misroutes the registers. The legacy 5-arg signatures must never be tried while the 2.02 signature resolves (one of them lands on an unrelated function — the root cause of the "engine re-stamps vanilla expansion" bug).
+### Bucket Type & Slot-Expansion Setter
+Bucket layout and item-definition routing must be selected by the admitted revision. Exact4014 ItemInfo default storage is a pair of **u16** values at `+0x248/+0x24A`; native Add Item uses the recovered variant0 bucket-routing helper rather than falling back to the first bag. Older `+0x428` observations apply only to their target. The native expansion setter dropped its dead pointer argument in TU2.02: `f(holder,int* outErr,u16 bucketType,u16 expansion)`. Its error/result and realm requirements remain separate from table field writes.
 
 ### The Free-Space Gate (Never Hooked)
 The "inventory full" pre-check before the insert planner (free = `(i16)cap(+0x14) - (i16)used(+0x12)` for non-stackables, a stack-max formula for stackables) has **no unique byte shape** in the 2.02 image (static hunts on the ~375 MB EXE found none — the refusal error is runtime-resolved). The mod keeps the gate inputs healthy instead: `RepairUsedSlots` recounts `used` downward to physical occupancy, and the anti-shrink guards in `ApplySlotCapToHolder` / `StampExpandOverride` keep expansion overrides in place.
 
 ### Item creation and current limitations
 
-The primary path allocates an instance ID, constructs `TrItemValue`, calls the native insertion planner, and commits server/client placements in their respective realms. Recent runtime logs resolve the constructor to `0x1423507B0`.
+The4014 path requires distinct validated authority/client holders, native bucket preflight, an authority-issued shared instance ID, native `TrItemValue` construction, planning and the recovered **five-argument bucket commit**. Cleanup runs in the same realm, with exact selector restoration. It never enters older raw merge/append, synthetic-ID or client-only success fallbacks. The planner trampoline is published before hook enablement.
 
-The actual implementation also has fallbacks: synthetic instance IDs/constructor data, main-bag or first-valid-bucket selection, direct stacking/copying when native placement fails, and additional post-commit field writes. `CommitAdd` reports success when **either** realm succeeds (`okClient || okServer`). Consequently, **Added is not proof of a complete native acquisition or later transfer/retrieval operation**. The Kuku Pot report remains a candidate item-state/synchronization issue until the exact spawned item and a naturally obtained control are compared. No pot-specific repair is implemented by the material or equipment-frame-time fixes.
+Those older fallbacks remain historical branches and must not be used to characterize4014 behavior. A server-first native operation can still partially succeed if subsequent client placement fails; it reports failure rather than inventing a rollback or a raw replacement. **Two native successes are not a save acknowledgement or proof of Kuku Pot retrieval.**
+
+### Numeric rows and authored names
+
+Modern ItemInfo and CharacterInfo rows hold numeric keys at+0. `info_keys.h` follows the proven published descriptor registry, lowercases the authored name, hashes it, compares full canonical strings in descriptor map+0x38, and returns the separately stored **actual key**. Numeric table map+0x58 then returns the row index; callers verify the resident row key. Scene catalogs use the same two-step distinction, not direct hash-to-row equivalence. Inventory owns a binding-validated name snapshot to avoid a reverse scan of thousands of nodes per catalog item; it invalidates on registry/map/table/world changes.
 
 ### Real-Time Differential Inventory Change Tracker & Buyback System
 To prevent displaying unobtained master database items as "missing", Trinity employs a real-time auto-diff snapshot engine:
@@ -287,7 +296,7 @@ To prevent displaying unobtained master database items as "missing", Trinity emp
 Worn equipment sits inside the character's actor component:
 $$\text{Actor} \longrightarrow \text{*(*(actor + 0x68) + 0x38)} = \text{Equip Component}$$
 
-That route is only a candidate. `ReadNativeEquipmentTable` requires Client/Server/Common MSVC RTTI and `comp+8 → owner+0x68 → sub+0x38 == comp`. The descriptor is at comp+0x90, array at descriptor+8, count at descriptor+0x10; count is 1–64, equipped-entry stride 0xD0 and tag +0xC8. A table-shaped allocation alone is insufficient.
+That route is only a candidate. The validator requires exact class metadata and `comp+8 → owner+0x68 → sub+0x38 == comp`. On4014 it resolves three unique constructor anchors, validates their common-constructor calls and shared virtual members, and classifies only their exact distinct module vtables. The installed table is comp+0xA0 → descriptor, data+8/count+0x10, row0xD0/tag0xC8. Older RTTI validation remains separate. A table-shaped allocation alone is insufficient.
 
 ### B. Dye Rendering Pipeline
 * **Palette Encoding**: 10 distinct color families with a 10x10 shade matrix + neutral gradient tones.
@@ -315,7 +324,7 @@ Constructed socket count varies by item and must be read from its vector:
 
 One request is pumped at least 16 ms apart. Both component realms are freshly verified, and holder cursors alternate: at most 2048 records/8 headers with a cooperative ~1 ms slice budget, versus the old 256-record/50 ms retry. Invalid/unavailable paths back off 500 ms. The budget applies to the scan portion, not every operation in the tick. Completion/matches reset on mutation or allocation changes. UI publication stays capped at 200 ms even while retries run; an unchanged value is not a reason to rebuild all display metadata.
 
-`Synced` requires verified client/server copies plus complete traversal of both holders. It does not acknowledge a game-save write. Equipment-profile I/O takes a value copy and runs in a worker; automatic replay of historical character/tag profiles remains disabled. Bulk bag/direct equip-swap paths still have older inline work and are not covered by this queue claim.
+`Synced` confirms verified component data, not a game-save write; the executor can accept distinct client/server component readbacks when holder traversal evidence keeps invalidating. Historical equipment-profile I/O uses value copies and automatic replay remains disabled. On4014, changed client refinement/socket additions queue a deduplicated game-thread two-argument native effect refresh, with owner/world/all-item/refinement/socket payload revalidation. A newer pending state replaces its stamp. Removals, durability-only updates and unchanged retries do not schedule empty-old refreshes; effect non-stacking still needs live validation.
 
 ### E. Material retouch and payload preservation
 
@@ -340,14 +349,11 @@ The native upsert's replacement branch copies bytes 0–12. `SameDyePayload` com
 
 ## 10. World Simulation, Atmosphere & Time Control
 
-### A. Time of Day Freezing
-Freezing time requires locking both layers:
-1. **Numeric Simulation Clock**: Hooks `kSig_FieldTimeTick` and forces elapsed delta time to `0.0`.
-2. **Sun Celestial Position**: Clamps the render manager's lower and upper azimuth limits to freeze sun position without stopping physics.
+### A. Time of day
+The numeric field-clock path is distinct from the render sun. Historical render-manager lower/upper clamps are **disabled on4014** because their field contract is unverified. A recovered field-time hook is not proof that the visible sun freezes.
 
-### B. Environment & Weather Override
-* Locates the global `EnvManager` via safe pointer scan.
-* Directly drives rain intensity, snow density, wind multipliers, turbulence lift, fog density, and cloud altitude parameters.
+### B. Environment and weather
+The4014 path uses re-anchored native rain/snow/dust getters and the proven environment-manager route. Raw cloud/wind/fog node writers are disabled rather than applying older float offsets to the new keyed-property table. See the current evidence matrix for the exact supported contract boundary.
 
 ---
 
@@ -366,10 +372,17 @@ For the recorded TU 2.00+ releases the revision moves per update. Current `Detec
 | `1.0.0.2658` | TU 2.00.01 |
 | `1.0.0.2692` | TU 2.00.02 |
 | `1.0.0.2760` | TU 2.01.00 |
-| `1.0.0.2850` | **TU 2.02.00** (detected at `revision >= 2800`) |
+| `1.0.0.2850` | TU 2.02.00 (detected at `revision >= 2800`) |
+| `1.0.0.2944` / `1.0.0.2976` | TU 2.03.x |
+| `1.0.0.3446` | TU 2.04.02 (gate `>= 3400`) |
+| `1.0.0.3576` | TU 2.04.08 |
+| `1.0.0.4014` | **TU 2.07.01** (current) |
+
+Only exact4014 earns `TU 2.07.01 (Active)`. The actual resource-version fixture and correctly mapped installed PE both confirm that label. Unverified3700/4015 are unsupported: gameplay hooks/mutation are not installed, while the overlay remains available. Never infer support solely from an open menu, a Ready flag or a revision threshold.
 
 ### The Live Machine Code Fingerprint Solution (legacy fallback, TU <= 1.18)
-Trinity uses the following decision structure (excerpt; omitted cases are documented in `src/core/version_detect.cpp`):
+Trinity uses the following decision structure (excerpt; omitted cases are documented in
+`src/core/version_detect.cpp`). The excerpt below is historical; the current ladder handles exact4014 and unsupported revisions before older branches.
 ```cpp
 const bool hasModernDyeBatch = (mem::FindPattern(game::kSig_DyeApplyBatch) != 0);
 const bool hasLegacyDyeBatch = (mem::FindPattern(game::kSig_DyeApplyBatch_Legacy) != 0);
@@ -401,7 +414,7 @@ if (g_versionInfo.revision >= 2800) {
 
 ### A. Disabled contracts must stay disabled
 
-- **Equipment refresh**: TU 2.02's old signature lands in Challenge Description UI at `0x140E7C580`. `Equipment::Tick` skips the legacy refresh path for revision >=2800. Refinement/socket updates do not call this function or fabricate vector allocations to force refresh.
+- **Wrong equipment targets:** TU2.02's generic refresh is Challenge Description UI; on4014 `0x141191780` is likewise not refresh and `0x14308B230` is not equipment batch. The proven4014 entries are `0x140B30C20` refresh and `0x140B1ED70` batch. Do not synthesize old batch wrappers to force a rebuild.
 - **DyeApplySlot**: the `0x142B41E60` hash/registry function is not a dye API. Native visual set/clear leaves are separate functions and remain available through validated client targets.
 - **RegisterCrimeEvent**: the removed hook used a `uint32_t` where the callee consumed a `const char*`, truncating pointers and faulting at `+0x1E4F217`. The current No Bounty feature uses the wanted-state evaluator and WantedInfo prices.
 
@@ -409,11 +422,11 @@ if (g_versionInfo.revision >= 2800) {
 
 | Signal | What it establishes | What it does not establish |
 |---|---|---|
-| Equipment `Synced` | Current client/server values verified and both holder scans complete | Game save committed to disk |
+| Equipment `Synced` | Distinct client/server component data verified; holder evidence is reported separately | Game save committed to disk or effects rebuilt without stacking |
 | Old `components=2 holders=0` | Two component readbacks succeeded on that visit; no handled holder item match counted | That no values changed, or that there are no inventory holders |
 | New incomplete `reason/cursor/restarts` | Where the request stopped and recorded scan progress | A single universal cause for every incomplete edit |
 | Dye `visual=FFF` | Wrappers completed for the 12 requested channels | Every part/pixel has a visibly different material |
-| Add Item `[server=1 client=1]` | Both add paths reported success | That both used native placement rather than direct fallback |
+|4014 Add Item success | Both validated holders completed the native placement path | Save/reload, retrieval or every later native item operation succeeds |
 
 `Trinity.log` records the build stamp. Match reports to that stamp and artifact hash, not only the mod's numeric version. A stale pointer in a log is not a live inspection target after a process restart or reload.
 
@@ -427,9 +440,11 @@ The DX12 overlay keeps **four submission slots**, also matching ImGui's frames-i
 
 `RepairInventorySlice` resumes occupancy counting and applies downward used-slot corrections only after validation. It does not reset item attributes or prove a save was repaired. UI refresh does not run the exhaustive RepairUsedSlots path. Some explicit legacy operations still invoke that helper.
 
-The earlier guide's proposed `ScaleGain` with a hard delta-20 clamp is **not the current implementation**. `friendly.cpp` hooks SetNpc/SetPet prologues, maintains previous values by key, and clamps resulting trust to 0–100; it currently writes fields at +0x20/+0x28. Error `298648703` alone does not prove a specific trust threshold, anti-cheat event, or corrupted save. Diagnose the actual transaction and build before assigning a cause.
+The earlier guide's proposed `ScaleGain` with a hard delta-20 clamp is **not the current implementation**. `friendly.cpp` hooks SetNpc/SetPet prologues, maintains previous values by key, and clamps resulting trust to 0–100; it currently writes fields at +0x20/+0x28.
 
-Kuku Pot retrieval remains an unconfirmed report. Check the exact item/type, spawned quantity, trainer version, error, and whether a naturally obtained copy works under the same conditions. Current Trinity spawning has direct-placement and partial-realm fallbacks (§8); generic item visibility is insufficient to diagnose pot-specific metadata requirements.
+On4014 the proposed popup tail is a generic HP/time writer, not a relationship writer, so both immediate and deferred wrong-cave installation are disabled. Existing relationship polling remains independent; no4014 in-game trust result is claimed. The pet-limit override is also disabled because native key67 was not established. See the current matrix. Error `298648703` alone proves neither a trust threshold nor save corruption.
+
+Kuku Pot retrieval remains an unconfirmed scenario. Compare exact item/type, quantity, build stamp/hash and a naturally obtained control. The4014 spawner uses both native placements; only older branches retain direct-placement/partial-realm fallbacks. Visibility alone does not establish a retrieval contract.
 
 ### E. Reproduce local checks
 
@@ -444,4 +459,4 @@ python -B "scripts/inspect_dye_material_native.py" --va 0x14074A930 --bytes 304
 
 The normal artifact is `build-clean/Trinity.asi`; extended hooks default OFF. Omitting BuildOnly also packages and attempts deployment, so it is not equivalent to this command. Record the resolved dependency commits: ImGui uses `v1.91.5-docking`, while MinHook currently tracks `master`.
 
-For build **Sep 16 2026 22:27:27**, all **10 CTest suites** passed. SHA-256: `54D518FB2C26C1ACCCFF3421DC20C123E27049B90F8D98B545E9513B29A92772`, MD5: `4BB83BE9C2E1594B0B565E706E7209E2`. Tests cover payload preservation, sparse retouch, profile storage, current native layouts, scan churn/yield, damage policy, overlay synchronization, dye-editor target-locking, and native character identity resolution. They do not execute an end-to-end gameplay test. See [the material fix report](2026-09-16_fix-dye-material-report.md) for scope, evidence and the call path.
+Current4014 local proof is centralized in [TU200_RE_NOTES.md §13.4](TU200_RE_NOTES.md#134-verification-record) and the [final validation record](work/compat-4014-validation.md). The normal x64 ASI compiled; five initial fixtures, DamagePolicy/InventoryScan and a separate corrected CharacterIdentity rerun total **eight distinct targeted passing suites**, not a full14-suite run. Actual-resource and mapped-metadata proofs are separate from CTest; mapping invokes no game entry/TLS/constructors/callbacks. The preserved November25 embedded stamp is not the new artifact's build time. No game launch, installation/deployment or end-to-end4014 gameplay result is claimed.

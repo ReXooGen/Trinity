@@ -9,7 +9,9 @@
 #include <chrono>
 #include <future>
 #include <atomic>
+#include <cmath>
 #include <windows.h>
+#include <intrin.h>
 #include <MinHook.h>
 
 #include "offsets.h"
@@ -35,6 +37,140 @@ namespace trinity::game
 
     namespace
     {
+        // BEGIN PE4014 immediate trust
+        using TrustPrepare4014_t = int32_t*(__fastcall*)(void*, int32_t*);
+        using TrustApply4014_t = int32_t*(__fastcall*)(void*, int32_t*, uint8_t, int64_t,
+                                                       const void*, uint8_t, uint8_t);
+        TrustPrepare4014_t oTrustPrepare4014 = nullptr;
+        TrustApply4014_t oTrustApply4014 = nullptr;
+        uintptr_t g_trustServerVtable4014 = 0;
+        uintptr_t g_trustApplyReturn4014 = 0;
+        struct TrustScope4014
+        {
+            uintptr_t transaction = 0;
+            uintptr_t owner = 0;
+            uintptr_t component = 0;
+        };
+        thread_local TrustScope4014 g_trustScope4014{};
+
+        bool IsNpcInteractionSource4014(uint8_t source)
+        {
+            // Native FriendlySource: Greet=1, Present=2, Talk=14. The observed
+            // NPC dialogue +5 event uses Talk, not Greet (see runtime capture).
+            return source == 1 || source == 2 || source == 14;
+        }
+
+        bool TrustOwnerCurrent4014(const TrustScope4014& scope)
+        {
+            uintptr_t owner = 0, sub = 0, component = 0, back = 0, vtable = 0;
+            return scope.transaction && scope.owner >= kMinPointer &&
+                scope.owner == Player::GetControlledOwner() &&
+                mem::ReadPtr(scope.transaction, &owner) && owner == scope.owner &&
+                mem::ReadPtr(owner + kOff_Owner_Actor, &sub) && sub >= kMinPointer &&
+                mem::ReadPtr(sub + kOff_Sub_FriendlyComp, &component) &&
+                component == scope.component && component >= kMinPointer &&
+                mem::ReadPtr(component + 8, &back) && back == owner &&
+                mem::ReadPtr(component, &vtable) && vtable == g_trustServerVtable4014 &&
+                g_trustServerVtable4014 != 0;
+        }
+
+        int32_t* __fastcall hkTrustApply4014(void* record, int32_t* status, uint8_t source,
+                                            int64_t gain, const void* date,
+                                            uint8_t interaction, uint8_t count)
+        {
+            // The only admitted caller supplies its working record, not the
+            // persisted ledger. Load/replication bypass this arithmetic call.
+            const State& st = State::Get();
+            if (reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_trustApplyReturn4014 &&
+                IsNpcInteractionSource4014(source) && gain > 0 && st.trustMult &&
+                std::isfinite(st.trustMultVal) && st.trustMultVal > 1.0f &&
+                TrustOwnerCurrent4014(g_trustScope4014))
+            {
+                // Never convert an unbounded float to i64. A requested gain
+                // of 200 reaches the native +100 cap even from its -100 floor.
+                const double scaled = static_cast<double>(gain) * st.trustMultVal;
+                if (gain < 200)
+                    gain = scaled >= 200.0 ? 200 : static_cast<int64_t>(scaled + 0.5);
+            }
+            return oTrustApply4014(record, status, source, gain, date, interaction, count);
+        }
+
+        int32_t* __fastcall hkTrustPrepare4014(void* transaction, int32_t* status)
+        {
+            const TrustScope4014 previous = g_trustScope4014;
+            TrustScope4014 scope{};
+            scope.transaction = reinterpret_cast<uintptr_t>(transaction);
+            uintptr_t sub = 0;
+            if (!mem::ReadPtr(scope.transaction, &scope.owner) ||
+                !mem::ReadPtr(scope.owner + kOff_Owner_Actor, &sub) ||
+                !mem::ReadPtr(sub + kOff_Sub_FriendlyComp, &scope.component) ||
+                !TrustOwnerCurrent4014(scope))
+                scope = {};
+            g_trustScope4014 = scope;
+            int32_t* result = nullptr;
+            // POD-only frame: restore authorization for nested prepares and
+            // native SEH unwinds without retaining owners across world reload.
+            __try { result = oTrustPrepare4014(transaction, status); }
+            __finally { g_trustScope4014 = previous; }
+            return result;
+        }
+        // END PE4014 immediate trust
+
+        void* g_trustPrepareTarget4014 = nullptr;
+        void* g_trustApplyTarget4014 = nullptr;
+        bool g_trustReady4014 = false;
+
+        bool InstallTrust4014()
+        {
+            const uintptr_t prepare = mem::FindPattern(kSig_FriendlyPrepare4014);
+            const uintptr_t arithmetic = mem::FindPattern(kSig_FriendlyArithmeticCall4014);
+            const uintptr_t type = mem::FindPattern(kSig_FriendlyServerType4014);
+            if (!prepare || !arithmetic || !type ||
+                mem::CountMatches(kSig_FriendlyPrepare4014) != 1 ||
+                mem::CountMatches(kSig_FriendlyArithmeticCall4014) != 1 ||
+                mem::CountMatches(kSig_FriendlyServerType4014) != 1 ||
+                arithmetic < prepare || arithmetic - prepare > 0x410)
+            {
+                LOG_WARN("friendly: immediate Greet/Present/Talk hooks unavailable; no delayed trust correction enabled.");
+                return false;
+            }
+            // The semantic call site binds the complete seven-argument ABI.
+            // Hook its ordinary E9 thunk using a typed MinHook wrapper, not a
+            // hand-written stack/return-address cave.
+            const uintptr_t call = arithmetic + 21;
+            const uintptr_t apply = mem::ResolveCall(call);
+            uint8_t opcode = 0;
+            if (!Read8(apply, &opcode) || opcode != 0xE9) return false;
+            g_trustServerVtable4014 = mem::ResolveRipAt(type + 5, 7);
+            g_trustApplyReturn4014 = call + 5;
+            g_trustPrepareTarget4014 = reinterpret_cast<void*>(prepare);
+            g_trustApplyTarget4014 = reinterpret_cast<void*>(apply);
+            const MH_STATUS prepared = MH_CreateHook(g_trustPrepareTarget4014,
+                reinterpret_cast<void*>(&hkTrustPrepare4014), reinterpret_cast<void**>(&oTrustPrepare4014));
+            const MH_STATUS applied = prepared == MH_OK ? MH_CreateHook(g_trustApplyTarget4014,
+                reinterpret_cast<void*>(&hkTrustApply4014), reinterpret_cast<void**>(&oTrustApply4014)) : MH_UNKNOWN;
+            // Publish both originals before either hook can execute. Queueing
+            // the pair gives MinHook one suspended-thread cutover.
+            if (prepared == MH_OK && applied == MH_OK &&
+                MH_QueueEnableHook(g_trustPrepareTarget4014) == MH_OK &&
+                MH_QueueEnableHook(g_trustApplyTarget4014) == MH_OK && MH_ApplyQueued() == MH_OK)
+            {
+                g_trustReady4014 = true;
+                LOG_OK("friendly: immediate native Greet/Present/Talk gain hooks installed (native ledger/popup clamp).");
+                return true;
+            }
+            if (prepared == MH_OK) MH_DisableHook(g_trustPrepareTarget4014);
+            if (applied == MH_OK) MH_DisableHook(g_trustApplyTarget4014);
+            if (prepared == MH_OK) MH_RemoveHook(g_trustPrepareTarget4014);
+            if (applied == MH_OK) MH_RemoveHook(g_trustApplyTarget4014);
+            g_trustPrepareTarget4014 = g_trustApplyTarget4014 = nullptr;
+            oTrustPrepare4014 = nullptr;
+            oTrustApply4014 = nullptr;
+            g_trustServerVtable4014 = g_trustApplyReturn4014 = 0;
+            LOG_ERR("friendly: immediate trust hook pair failed; rolled back without a poll fallback.");
+            return false;
+        }
+
         // Direct SetNpc and SetPet Leaf Setters (Gift / Dialogue / Pet Taming records)
         // Strictly isolated to gifting, feeding, and taming interactions.
         using FriendlySet_t = void*(__fastcall*)(void* mapOwner, void* record);
@@ -97,19 +233,28 @@ namespace trinity::game
         //   rcx = arg1, dx = arg2 (tag), r8 = arg3 (delta per offsets.h),
         //   r9 = arg4, stack5 = [rsp+0x20] at thunk entry
         extern "C" __int64 ScaleTrustDeltaEx(__int64 a1, unsigned __int16 tag, __int64 delta,
-                                             __int64 a4, __int64 stack5)
+                                             __int64 a4, __int64 stack5, __int64 retAddr)
         {
-            const State& st = State::Get();
+            // Hot path: this thunk is also reached from a per-object update
+            // caller (live 2026-11-25: tag=0, delta = game tick counter, one
+            // call per object per frame), so nothing here may touch the log
+            // unless the perf diagnostics are on. Calls/s is what proves the
+            // rate; the return address names the caller.
+            static std::atomic<ULONGLONG> s_calls{ 0 };
+            const ULONGLONG calls = ++s_calls;
             static ULONGLONG s_nextRawLog = 0;
             const ULONGLONG now = GetTickCount64();
+            const State& st = State::Get();
             const bool multOn = st.trustMult && st.trustMultVal > 1.0f;
             if (multOn && now >= s_nextRawLog)
             {
                 s_nextRawLog = now + 1000;
-                LOG_INFO("friendly: apply-raw a1=%llx tag=0x%X r8=%lld r9=%llx [rsp+20]=%llx",
-                         static_cast<unsigned long long>(a1), static_cast<unsigned>(tag),
-                         static_cast<long long>(delta), static_cast<unsigned long long>(a4),
-                         static_cast<unsigned long long>(stack5));
+                LOG_INFO("friendly: apply-raw calls=%llu/s a1=%llx tag=0x%X r8=%lld r9=%llx [rsp+20]=%llx ret=%llx",
+                         static_cast<unsigned long long>(calls), static_cast<unsigned long long>(a1),
+                         static_cast<unsigned>(tag), static_cast<long long>(delta),
+                         static_cast<unsigned long long>(a4), static_cast<unsigned long long>(stack5),
+                         static_cast<unsigned long long>(retAddr));
+                s_calls.store(0, std::memory_order_relaxed);
             }
             if (!multOn || delta <= 0 || delta > kFriendly_Max)
                 return delta;
@@ -288,30 +433,31 @@ namespace trinity::game
             //   stack5 = [E+0x28] = [rsp+0x80]
             //   a1     = [E+0x08] = [rsp+0x60]
             //   a4     = [rsp+0x18] (the pushed original r9)
-            uint8_t stub[96] = {
-                0x51, 0x52,                                     // push rcx, rdx
-                0x41, 0x51, 0x41, 0x52, 0x41, 0x53,             // push r9,r10,r11
-                0x48, 0x83, 0xEC, 0x30,                         // sub rsp,30h
-                0x4C, 0x8B, 0x94, 0x24, 0x80, 0x00, 0x00, 0x00, // mov r10,[rsp+80h]  (stack5)
-                0x4C, 0x89, 0x54, 0x24, 0x20,                   // mov [rsp+20h],r10  (arg5)
-                0x48, 0x8B, 0x8C, 0x24, 0x60, 0x00, 0x00, 0x00, // mov rcx,[rsp+60h]  (a1)
-                0x0F, 0xB7, 0xD2,                               // movzx edx,dx       (tag)
-                0x4C, 0x8B, 0x8C, 0x24, 0x18, 0x00, 0x00, 0x00, // mov r9,[rsp+18h]   (a4)
-                0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<fn>
-                0xFF, 0xD0,                                     // call rax
-                0x49, 0x89, 0xC0,                               // mov r8, rax       (result)
-                0x48, 0x83, 0xC4, 0x30,                         // add rsp,30h
-                0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59,             // pop r11,r10,r9
-                0x5A, 0x59,                                     // pop rdx, rcx
-                0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<tramp>
-                0xFF, 0xE0                                      // jmp rax
+            uint8_t stub[128] = {
+            0x51, 0x52,                                     // push rcx, rdx
+            0x41, 0x51, 0x41, 0x52, 0x41, 0x53,             // push r9,r10,r11
+            0x48, 0x83, 0xEC, 0x30,                         // sub rsp,30h
+            0x4C, 0x8B, 0x94, 0x24, 0x80, 0x00, 0x00, 0x00, // mov r10,[rsp+80h]  (stack5)
+            0x4C, 0x89, 0x54, 0x24, 0x20,                   // mov [rsp+20h],r10  (arg5)
+            0x4C, 0x8B, 0x94, 0x24, 0x58, 0x00, 0x00, 0x00, // mov r10,[rsp+58h]  (orig ret addr)
+            0x4C, 0x89, 0x54, 0x24, 0x28,                   // mov [rsp+28h],r10  (arg6)
+            0x48, 0x8B, 0x8C, 0x24, 0x60, 0x00, 0x00, 0x00, // mov rcx,[rsp+60h]  (a1)
+            0x0F, 0xB7, 0xD2,                               // movzx edx,dx       (tag)
+            0x4C, 0x8B, 0x8C, 0x24, 0x18, 0x00, 0x00, 0x00, // mov r9,[rsp+18h]   (a4)
+            0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<fn>
+            0xFF, 0xD0,                                     // call rax
+            0x49, 0x89, 0xC0,                               // mov r8, rax       (result)
+            0x48, 0x83, 0xC4, 0x30,                         // add rsp,30h
+            0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59,             // pop r11,r10,r9
+            0x5A, 0x59,                                     // pop rdx, rcx
+            0x48, 0xB8, 0,0,0,0,0,0,0,0,                    // movabs rax,<tramp>
+            0xFF, 0xE0                                      // jmp rax
             };
             const uint64_t fnAddr = reinterpret_cast<uint64_t>(&ScaleTrustDeltaEx);
             const uint64_t jmpAddr = static_cast<uint64_t>(tramp);
-            std::memcpy(stub + 0x2E, &fnAddr, 8);    // movabs rax,<fn>   @ +0x2C, imm @ +0x2E (capstone-verified)
-            std::memcpy(stub + 0x49, &jmpAddr, 8);   // movabs rax,<tramp> @ +0x47, imm @ +0x49
-            static_assert(sizeof(stub) >= 0x53, "trust apply stub overflows its buffer");
-
+            std::memcpy(stub + 0x3B, &fnAddr, 8);    // movabs rax,<fn>   @ +0x39, imm @ +0x3B (capstone-verified)
+            std::memcpy(stub + 0x56, &jmpAddr, 8);   // movabs rax,<tramp> @ +0x54, imm @ +0x56
+            static_assert(sizeof(stub) >= 0x60, "trust apply stub overflows its buffer");
             // The 5-byte jmp back to the patch site is a rel32, so the cave
             // must sit within +-2 GB of the patch site. Walk REAL free holes
             // from VirtualQuery instead of a hint grid: the image area is
@@ -507,6 +653,8 @@ namespace trinity::game
 
     bool Friendly::Install()
     {
+        if (core::GetGameVersion().revision >= 4014)
+            return core::GetGameVersion().revision == 4014 && InstallTrust4014();
         // 0. TU 2.04 ledger writer hook (SetNpc/SetPet were inlined; this shared
         //    record writer is their 3446 successor and serves both realms).
         //    3446-pinned: skip on 3460+ - the prologue bytes repeat across the
@@ -552,7 +700,7 @@ namespace trinity::game
         //        only after the relocated instruction would have run. Entry
         //        == first instruction, so the trampoline (relocated 5 bytes +
         //        jmp entry+5) preserves the frame contract exactly.
-        if (core::GetGameVersion().revision >= 3460)
+        if (core::GetGameVersion().revision >= 3460 && core::GetGameVersion().revision < 4014)
         {
             const uintptr_t applyAddr = mem::FindPattern(kSig_FriendlyApplyThunk3460);
             if (applyAddr && mem::CountMatches(kSig_FriendlyApplyThunk3460) == 1)
@@ -947,6 +1095,11 @@ namespace trinity::game
     // coexist with the __try blocks Tick uses for the sweep and poll.
     void PumpApplyThunkDerive()
     {
+        if (core::GetGameVersion().revision >= 4014)
+        {
+            s_tryDeriveThunk = false;
+            return;
+        }
         if (!s_tryDeriveThunk || g_applyTarget) return;
         if (s_deriveFut.valid())
         {
@@ -1009,6 +1162,14 @@ namespace trinity::game
         const bool writerAuthoritative = (!is3460 && g_hooksInstalled) || applyHookLive;
         if (core::GetGameVersion().revision < 3400) return;
         const State& st = State::Get();
+        if (core::GetGameVersion().revision >= 4014)
+        {
+            // Max Trust is a separate explicit feature. The multiplier has no
+            // poll, baseline, queued surplus or replica correction on PE4014.
+            if (st.trustMult && st.trustMultVal > 1.0f && st.maxTrust)
+                __try { SweepMaxTrust(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            return;
+        }
 
         // Deferred apply-thunk derivation runs REGARDLESS of the toggle: the
         // cave has to exist before the first multiplied gain, and gating it on
@@ -1051,6 +1212,19 @@ namespace trinity::game
 
     void Friendly::Remove()
     {
+        g_trustReady4014 = false;
+        if (g_trustPrepareTarget4014)
+        {
+            MH_DisableHook(g_trustPrepareTarget4014);
+            MH_RemoveHook(g_trustPrepareTarget4014);
+            g_trustPrepareTarget4014 = nullptr;
+        }
+        if (g_trustApplyTarget4014)
+        {
+            MH_DisableHook(g_trustApplyTarget4014);
+            MH_RemoveHook(g_trustApplyTarget4014);
+            g_trustApplyTarget4014 = nullptr;
+        }
         // A derive worker may still be sweeping executable memory. Join it
         // before the module can unload: a detached sweep touching a freed
         // image is the one crash this path could produce.
@@ -1107,6 +1281,7 @@ namespace trinity::game
 
     bool Friendly::Ready()
     {
+        if (core::GetGameVersion().revision >= 4014) return g_trustReady4014;
         // TU 2.04: the SetNpc/SetPet hooks are gone (inlined upstream), but the
         // component poll in Friendly::Tick scales trust without them. The menu
         // must not claim "Unavailable right now." while the poll path works.

@@ -54,6 +54,21 @@ if(ENABLE_EXTENDED_HOOKS)
     set(EXTENDED_SOURCES src/game/dlc.cpp)
 endif()
 
+# Read-only archive readers shared by the menu and offline tests.
+add_library(TrinityDlcData STATIC
+    src/game/pak_index.cpp
+    src/game/dlc_catalog.cpp
+    src/game/dlc_items.cpp
+    src/game/dlc_ships.cpp
+    src/game/dlc_quests.cpp
+    src/game/item_names.cpp
+)
+target_include_directories(TrinityDlcData PUBLIC src)
+target_compile_definitions(TrinityDlcData PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+    target_compile_options(TrinityDlcData PRIVATE /guard:cf)
+endif()
+
 # --- Trinity ASI -----------------------------------------------------------
 add_library(Trinity SHARED
     src/dllmain.cpp
@@ -72,7 +87,6 @@ add_library(Trinity SHARED
     src/game/equipment_logic.cpp
     src/game/friendly.cpp
     ${EXTENDED_SOURCES}
-    src/game/item_names.cpp
     src/game/pak.cpp
     src/hooks/dx12_hook.cpp
     src/hooks/input.cpp
@@ -82,12 +96,14 @@ add_library(Trinity SHARED
     src/gui/widgets.cpp
     src/gui/icons.cpp
     src/gui/menu.cpp
+    src/gui/dlc_menu.cpp
     src/Trinity.rc               # VERSIONINFO -> legitimate PE metadata for AV/ML scoring
 )
 
 target_include_directories(Trinity PRIVATE src)
 # Resolve #include "core/version.h" from the .rc via an explicit /I for the RC compiler.
 target_include_directories(Trinity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(Trinity PRIVATE TrinityDlcData)
 target_link_libraries(Trinity PRIVATE imgui minhook d3d12 dxgi dwmapi imm32 xinput9_1_0 version hid setupapi)
 target_compile_definitions(Trinity PRIVATE
     WIN32_LEAN_AND_MEAN
@@ -114,7 +130,28 @@ if(MSVC)
 endif()
 
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    function(add_dlc_test target source)
+        add_executable(${target} ${source})
+        target_link_libraries(${target} PRIVATE TrinityDlcData)
+        target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        # Keep the test assertions active even in a Release build.
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${target} PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME ${target} COMMAND ${target})
+    endfunction()
+    add_dlc_test(TrinityDlcItemsTests tests/dlc_items_tests.cpp)
+    add_dlc_test(TrinityDlcCatalogTests tests/dlc_catalog_tests.cpp)
+    add_dlc_test(TrinityDlcBrowseTests tests/dlc_browse_tests.cpp)
+
+    add_executable(TrinityKeybindSettingsTests tests/keybind_settings_tests.cpp src/core/settings.cpp src/core/localization.cpp)
+    target_include_directories(TrinityKeybindSettingsTests PRIVATE src)
+    target_compile_definitions(TrinityKeybindSettingsTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    add_test(NAME TrinityKeybindSettingsTests COMMAND TrinityKeybindSettingsTests)
+
     add_executable(TrinityDyeProfileTests tests/dye_profiles_tests.cpp src/game/dye_profiles.cpp)
     target_include_directories(TrinityDyeProfileTests PRIVATE src)
     target_compile_definitions(TrinityDyeProfileTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -134,10 +171,23 @@ if(BUILD_TESTING)
     add_test(NAME TrinityInventoryScanTests COMMAND TrinityInventoryScanTests)
     add_executable(TrinityEquipmentTableTests
         tests/equipment_table_tests.cpp
-        src/game/equipment_logic.cpp)
+        src/game/equipment_logic.cpp
+        src/mem/scanner.cpp)
     target_include_directories(TrinityEquipmentTableTests PRIVATE src)
     target_compile_definitions(TrinityEquipmentTableTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     add_test(NAME TrinityEquipmentTableTests COMMAND TrinityEquipmentTableTests)
+    add_executable(TrinityInfoTableTests tests/info_table_tests.cpp)
+    target_include_directories(TrinityInfoTableTests PRIVATE src)
+    target_compile_definitions(TrinityInfoTableTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    add_test(NAME TrinityInfoTableTests COMMAND TrinityInfoTableTests)
+    add_executable(TrinityNativeInfoKeysTests tests/native_info_keys_tests.cpp src/mem/scanner.cpp)
+    target_include_directories(TrinityNativeInfoKeysTests PRIVATE src)
+    target_compile_definitions(TrinityNativeInfoKeysTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    add_test(NAME TrinityNativeInfoKeysTests COMMAND TrinityNativeInfoKeysTests)
+    add_executable(TrinityRealmFlagsTests tests/realm_flags_tests.cpp)
+    target_include_directories(TrinityRealmFlagsTests PRIVATE src)
+    target_compile_definitions(TrinityRealmFlagsTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    add_test(NAME TrinityRealmFlagsTests COMMAND TrinityRealmFlagsTests)
     add_executable(TrinitySocketLayoutTests tests/socket_layout_tests.cpp)
     target_include_directories(TrinitySocketLayoutTests PRIVATE src)
     target_compile_definitions(TrinitySocketLayoutTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -154,5 +204,24 @@ if(BUILD_TESTING)
         add_test(NAME TrinityCharacterIdentityTests
             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/character_identity_tests.py)
         set_tests_properties(TrinityDyeEditorTests TrinityCharacterIdentityTests PROPERTIES TIMEOUT 90)
+        add_test(NAME TrinityTravelCatalogTests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/travel_catalog_tests.py)
+        set_tests_properties(TrinityTravelCatalogTests PROPERTIES TIMEOUT 90)
+        add_test(NAME TrinityInventoryAddTests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/inventory_add_tests.py)
+        add_test(NAME TrinityInventoryNativeAddTests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/inventory_native_add_tests.py)
+        add_test(NAME TrinityInventoryAuthoredKeyTests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/inventory_authored_key_tests.py)
+        set_tests_properties(TrinityInventoryAddTests TrinityInventoryNativeAddTests TrinityInventoryAuthoredKeyTests PROPERTIES TIMEOUT 90)
+        add_test(NAME TrinityFriendlyImmediateTests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/friendly_immediate_tests.py)
+        set_tests_properties(TrinityFriendlyImmediateTests PROPERTIES TIMEOUT 90)
+        add_test(NAME TrinityMarkerStateTests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/marker_state_tests.py)
+        set_tests_properties(TrinityMarkerStateTests PROPERTIES TIMEOUT 90)
+        add_test(NAME TrinityNoBountyTests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/no_bounty_tests.py)
+        set_tests_properties(TrinityNoBountyTests PROPERTIES TIMEOUT 90)
     endif()
 endif()

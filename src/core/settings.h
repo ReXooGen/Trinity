@@ -2,14 +2,15 @@
 
 namespace trinity
 {
-    // Feature persistence: a plain-text Trinity.ini next to Trinity.asi.
+    // Prefer Trinity.ini beside Trinity.asi. If the loader switched between
+    // bin64 and mods, reuse the existing file rather than fork the settings.
     // The Auto Save flag itself is always read and written; the feature
     // values (God Mode, damage multipliers, Game Speed...) are only applied
     // on load when Auto Save was on last session.
     class Settings
     {
     public:
-        static void Load();          // read Trinity.ini; restore features if Auto Save was on
+        static void Load(const wchar_t* modulePath); // full path of the loaded ASI
         static void Save();          // write the Auto Save flag + current feature values (owner only)
         static void ResetFeatures(); // put every feature in State back to its default
         static void ResetBinds();    // put every key/pad bind in State back to its default

@@ -41,11 +41,10 @@ namespace trinity::ui
     // when the matching analog trigger is pulled past the movement hook's own
     // threshold (teleport.cpp PollFlyPadMask) - so capturing a Free Flight
     // pad bind can recognize a trigger the same way the hook that reads it
-    // back does. Menu Key/Button binds don't use this (PollToggleCombo only
-    // ever tests the 16 real wButtons bits).
+    // back does. Menu toggle capture and polling use this same representation.
     unsigned int PadButtonsWithTriggers();
 
-    // Rising edge of the menu toggle - INSERT (keyboard) or LB + DOWN (pad).
+    // Rising edge of the configured keyboard or controller menu toggle.
     // Polled once per frame from the render loop so it works regardless of
     // window focus / message delivery; flip State::menuOpen when it returns true.
     bool PollMenuToggle();

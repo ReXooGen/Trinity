@@ -1,7 +1,9 @@
-#pragma once
+ #pragma once
+ 
+ #include <cstddef>
+ #include <cstdint>
 
-#include <cstddef>
-#include <cstdint>
+#include "realm_flags.h"
 
 namespace trinity::game
 {
@@ -322,8 +324,8 @@ namespace trinity::game
         static void StampSlotTableForLoad(int value);
         static void RequestSlotApply();
 
-        // No Bounty: zero every WantedInfo row's _increasePrice and TribeInfo's _wantedCrimeType
-        // so crimes do not accumulate bounties or trigger wanted aggression. Session-only.
+        // Game-thread only. PE4014: native current-faction forgiveness and
+        // pursuit notification; dynamic cleared state may persist in saves.
         static bool SetNoBounty(bool enable);
 
         // Reflection table resolution helper
@@ -349,12 +351,9 @@ namespace trinity::game
         static bool NameForTypeId(uint16_t typeId, char* out, size_t n);
         static bool IconForTypeId(uint16_t typeId, char* out, size_t n);
 
-        // The live player CHARACTER of each realm (0 while unresolved), and the
-        // calling thread's client/server realm flag address - the dual-realm
-        // plumbing dye.cpp uses to reach both equip components and to write the
-        // server-authority one. See the add-item notes for the rules (write
-        // both, switch the realm around the server write, always restore the
-        // flag).
+        using RealmState = trinity::game::RealmState;
+        static bool SwitchRealm(uint8_t value, RealmState& previous);
+        static bool RestoreRealm(const RealmState& previous);
         struct CandidateHolder
         {
             uintptr_t container = 0;
@@ -381,8 +380,6 @@ namespace trinity::game
         static int CharacterAddrs(int index, uintptr_t* out, int maxCount);
 
         static int       ActivePlayerCharacterIdx();
-        static uintptr_t RealmFlagAddress(uint8_t* outVal);
-        static bool WriteRealmFlags(uintptr_t flagAddress, uint8_t value);
         static uintptr_t ClientHolderAddr();
         static uintptr_t ServerHolderAddr();
         static uint64_t MutationEpoch();

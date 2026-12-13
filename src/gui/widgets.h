@@ -76,7 +76,10 @@ namespace trinity::ui
 
     // Cycles through `items`; Left/Right picks, Enter/A advances.
     bool Combo(const char* label, int* index, const char* const* items,
-               int count, const char* desc = nullptr);
+               int count, const char* desc = nullptr, bool fitColumns = false);
+
+    // Read-only label/value row, with optional description in the footer panel.
+    void InfoRow(const char* label, const char* value, const char* desc = nullptr);
 
     // Pushes submenu `id` when activated; `label` (minus any trailing
     // "  (count)") becomes its breadcrumb title.
@@ -95,7 +98,7 @@ namespace trinity::ui
     // State::textCapture); Enter / Esc or moving off the row stops it.
     // Backspace edits, Del / X clears the whole filter. Returns true when
     // the buffer changed this frame.
-    bool Search(char* buf, size_t cap, const char* desc = nullptr);
+    bool Search(char* buf, size_t cap, const char* desc = nullptr, bool utf8 = false);
 
     // Editable text field (e.g. rename bookmark). Enter / A starts typing;
     // Enter / Esc stops. Backspace edits, Del / X clears. Returns true when buffer changed.

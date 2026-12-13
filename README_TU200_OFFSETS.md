@@ -1,12 +1,16 @@
 # Trinity — Title Update 2.02.00 Offset & Data Reference (PE 1.0.0.2850)
 
-> **Game Build**: Crimson Desert TU **2.02.00** · PE Revision **`1.0.0.2850`**  
-> **Revision Ladder** (runtime fingerprint source, `src/core/version_detect.cpp`): `1.0.0.2474` = TU 1.18.02 · `1.0.0.2625` = TU 2.00.00 · `1.0.0.2658` = TU 2.00.01 · `1.0.0.2692` = TU 2.00.02 · `1.0.0.2760` = TU 2.01.00 · **`1.0.0.2850` = TU 2.02.00** · `1.0.0.2944/2976` = TU 2.03.x · **`1.0.0.3446` = TU 2.04.02 (current, gate `>= 3400`)**  
-> **Preferred Image Base**: `0x140000000` · PE timestamp **`0x6AA22ABB`** for the inspected game build. Addresses below are preferred VAs, not reusable heap pointers.
+> **Game Build**: Crimson Desert TU **2.02.00** · PE Revision **`1.0.0.2850`**. This page documents the 2.02 layout and is retained as version-specific history; it is not the current target.
+> **Current target**: TU **2.07.01** (PE **1.0.0.4014**, Steam build 27311695), mod **v1.4.4**. The 4014 compatibility matrix, evidence tiers, and what remains unvalidated live in **[TU200_RE_NOTES.md § 13](TU200_RE_NOTES.md)** — that section is the single source for the 4014 pass and is not duplicated here. The current revision-gated values are in `src/game/offsets.h`.
+> **4014 row fields and names:** the tables below are historical. Current fields are recovered from named native deserializers; `row+0` is numeric, not a string pointer. Authored Item/Character/Scene names are resolved through a separate lowercase-name map before the numeric-key map. The implemented contracts and verification results are centralized in §13.
+> **Revision Ladder** (runtime fingerprint source, `src/core/version_detect.cpp`): `1.0.0.2474` = TU 1.18.02 · `1.0.0.2625` = TU 2.00.00 · `1.0.0.2658` = TU 2.00.01 · `1.0.0.2692` = TU 2.00.02 · `1.0.0.2760` = TU 2.01.00 · **`1.0.0.2850` = TU 2.02.00** · `1.0.0.2944/2976` = TU 2.03.x · `1.0.0.3446` = TU 2.04.02 · `1.0.0.3576` = TU 2.04.08 (gate `>= 3400`) · **`1.0.0.4014` = TU 2.07.01** (current; only the exact revision earns the named label).
+> **Preferred Image Base**: `0x140000000` · PE timestamp **`0x6AA22ABB`** for the 2.02 build this page describes. Addresses below are preferred VAs, not reusable heap pointers.
 >
-> **Updated**: 2026-11-01, through the TU 2.04.02 live-validation pass, mod v1.4.3. The filename retains its TU200 name for existing links. **2.04 note**: everything on this page describes the 2.02 layout; the current offsets live in `src/game/offsets.h` (revision-gated) and the 2.04-specific findings are recorded in [TU200_RE_NOTES.md § 11](TU200_RE_NOTES.md). Key 2.04 deltas, all live-verified: ItemDef re-laid out (BucketType +0x428 → **+0x240**; enchant/cooldown/charge offsets from the 2.03 fork are NOT valid on 3446), TLS realm split into **two** bytes (0x1EB globals + 0x1FE allocator, both flipped by `WriteRealmFlagsImpl`), FrameTimerUpdate struct `appMgr+0x68` / delta `+0x6C`, and the storage UI denominator is `_defaultSlotCount` (+0x10), not `_maxSlotCount`.
+> **Updated**: 2026-12-13, mod v1.4.4 — current 4014 native contracts, compiled fixtures and mapped-metadata proof are linked above. The body remains a version-specific historical reference; no September/October artifact hash identifies the current build.
 >
 > **Scanner**: `src/mem/scanner.cpp` primarily selects committed, readable spans with `VirtualQuery`, excluding guard/no-access pages. If no spans are found, a PE-section-header fallback is used. Readable spans can still contain unrelated matching code: a unique AOB is not an ABI or ownership proof.
+>
+> **Current implementation references:** `info_keys.h` supplies collision-safe authored-name → actual-key → numeric-row resolution; `equipment_table.h` supports exact COL-free constructor profiles on 4014 while retaining older primary-COL RTTI; `realm_flags.h` independently snapshots/restores both TLS selector bytes. The normal x64 ASI compiled and eight distinct targeted suites ultimately passed; artifact identity and exact command outcomes are centralized in [§13.4](TU200_RE_NOTES.md#134-verification-record). No in-game validation or installation/deployment is implied.
 
 ---
 
@@ -152,7 +156,7 @@ name = (off < size) ? (data + off) : "";
 - Earlier reload-stat and mount-visual changes were confirmed working by the user. The later frame-time and material patches have local build/fixture coverage; their latest visual/FPS results still need in-game confirmation.
 - `DyeVisualSet` and `DyeVisualClear` remain active, including staged mount updates. Disabling the unrelated `DyeApplySlot` does not disable all live per-channel rendering.
 - Diagnose freezes from a matching build stamp, log, and reproduction. Neither an incomplete edit nor a freeze alone establishes a corrupted save.
-- Latest build `Sep 16 2026 22:27:27`: 10/10 CTest suites passed (adds `TrinityDyeEditorTests` and `TrinityCharacterIdentityTests` for the Dye Equipment NPC-misidentification fix). SHA-256 `54D518FB2C26C1ACCCFF3421DC20C123E27049B90F8D98B545E9513B29A92772`, MD5 `4BB83BE9C2E1594B0B565E706E7209E2`. See [the material fix report](2026-09-16_fix-dye-material-report.md).
+- Historical build `Sep 16 2026 22:27:27`: 10/10 CTest suites passed. SHA-256 `54D518FB2C26C1ACCCFF3421DC20C123E27049B90F8D98B545E9513B29A92772`, MD5 `4BB83BE9C2E1594B0B565E706E7209E2`. This is not the current 4014 artifact. See [the material fix report](2026-09-16_fix-dye-material-report.md).
 
 ---
 

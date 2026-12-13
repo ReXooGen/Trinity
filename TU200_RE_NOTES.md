@@ -2,10 +2,10 @@
 
 > **Inspected binary**: TU 2.02.00, PE timestamp `0x6AA22ABB` · **Preferred image base**: `0x140000000`.
 >
-> **Current target**: TU **2.04.02** (PE **1.0.0.3446**) — see **§ 11** for the 2.04 findings, the live-validation table for PR #2, and the 3446 repair pass. The filename is retained for existing links.
+> **Current target**: TU **2.07.01** (PE **1.0.0.4014**, Steam build 27311695) at mod **v1.4.4** — see **§ 13** for the 4014 compatibility matrix and its evidence boundaries. **§ 11** (TU 2.04.02 / PE 1.0.0.3446, 2026-11-01) is retained as the last live-validated historical record, not the current target. The filename is retained for existing links.
 >
-> **Revision Ladder** (runtime fingerprint source, `src/core/version_detect.cpp`): `1.0.0.2474` = TU 1.18.02 · `1.0.0.2625` = TU 2.00.00 · `1.0.0.2658` = TU 2.00.01 · `1.0.0.2692` = TU 2.00.02 · `1.0.0.2760` = TU 2.01.00 · **`1.0.0.2850` = TU 2.02.00** (detected at `revision >= 2800`) · `1.0.0.2944/2976` = TU 2.03.x · **`1.0.0.3446` = TU 2.04.02** (gate `>= 3400`).  
-> **Updated**: 2026-11-01, mod v1.4.3 — TU 2.04.02 live validation and repair pass on top of PR #2 by **lucasfelipe24**; the TU200 filename is retained for existing links.
+> **Revision Ladder** (runtime fingerprint source, `src/core/version_detect.cpp`): `1.0.0.2474` = TU 1.18.02 · `1.0.0.2625` = TU 2.00.00 · `1.0.0.2658` = TU 2.00.01 · `1.0.0.2692` = TU 2.00.02 · `1.0.0.2760` = TU 2.01.00 · **`1.0.0.2850` = TU 2.02.00** (detected at `revision >= 2800`) · `1.0.0.2944/2976` = TU 2.03.x · `1.0.0.3446` = TU 2.04.02 · `1.0.0.3576` = TU 2.04.08 (gate `>= 3400`) · **`1.0.0.4014` = TU 2.07.01** (current; only the exact revision earns the named label).  
+> **Updated**: 2026-12-13, mod v1.4.4 — 4014 native-contract integration with focused fixtures and mapped-metadata verification. The TU 2.04.02 live-validation record below remains historical.
 >
 > **Scanner**: primarily VirtualQuery-based readable committed spans, with a PE-section fallback if no spans are found. A match still needs caller/ABI validation.
 >
@@ -148,10 +148,10 @@ See [the material-fix report](2026-09-16_fix-dye-material-report.md) for Evidenc
 
 - **Named Dye Profiles**: `Trinity_DyeProfiles.dat`, magic `TRDYPR01`, 300-byte records, FNV32 checksum, up to 64 profiles. Exact revision/type/mode compatibility; capture after the save is loaded, not raw-save parsing. Apply restores all 12 zones and explicit natural clears. Temporary-file commit and worker value copies protect the library; the format is separate from `Trinity_DyeCache.dat` and historical equipment INI.
 - **Performance logs**: SYSTEM → Performance Diagnostics, default `perfLogging=0`. `game-tick max/10s` is a maximum invocation per subsystem, not average/frame cost; maxima from different frames must not be summed. Reports use the 2 ms threshold.
-- **Kuku Pot retrieval**: still a reported scenario needing exact item/version/error and a naturally obtained control. AddInRealm can fall back to direct slot mutation; CommitAdd accepts either-realm success. Those are plausible trainer-side contributors, not a confirmed pot-specific root cause.
+- **Kuku Pot retrieval**: still needs an exact item/version/error and naturally obtained control. Older add-item branches contain direct mutation and partial-realm fallbacks; the 4014 path instead requires distinct native server/client placements. Neither establishes pot-specific behavior without a gameplay reproduction.
 - **Trust/disconnect**: the current setter implementation is not the older proposed delta-20 clamp. Do not use error 298648703 alone to diagnose a particular trust threshold or save corruption.
 
-## 10. Latest verification record
+## 10. Historical verification record — September 2026
 
 | Item | Result |
 |---|---|
@@ -174,7 +174,7 @@ python -B "scripts/inspect_dye_material_native.py" --va 0x14074A930 --bytes 304
 
 Older binary addresses, test counts, and results above are observations for their recorded build. Future builds must record a fresh stamp/hash and rerun the relevant checks.
 
-## 11. Title Update 2.04.02 (PE 1.0.0.3446)
+## 11. Title Update 2.04.02 (PE 1.0.0.3446) — historical validation record
 
 Static analysis of EXE SHA-256 `fec07be1b725a46624d31fcd74bf3730ea809765226cea6bde01607ab2d79f66`, contributed by **lucasfelipe24** (PR #2, merged 2026-10-31, authored against PE 3460; the gate `>= 3400` also admits 3446). Live validation below by **ReXooGen / Lian**, 2026-10-31 sessions (builds `Oct 31 21:29` → `23:54`, PIDs 41612/12156/38012, game EXE 3446). Revision gate: `>= 3400`.
 
@@ -248,3 +248,94 @@ Game updated 2026-11-01 ~08:00 to PE 1.0.0.3460 (exe 329,084,312 bytes; was 332,
    learn the dispatch site on first greet/gift, then scale there.
 4. Frame drop: re-measure on 3460 (PLAYER root clean at a49906e on 3446; dyeslots hint
    shipped in the same build).
+
+## 13. TU 2.07.01 (PE 1.0.0.4014) — contract matrix
+
+Current target: mod **v1.4.4**, PE **1.0.0.4014**, Steam build **27311695**, preferred base `0x140000000`; executable SHA-256 **`99663EEDD467A04B4C79DC1BD250003C9BE49E39043EBA853052EFDB0C4ADA8B`**. No new4014 artifact has been exercised in game.
+
+### 13.1 Evidence tiers
+
+- **Native:** static caller/ABI/serializer proof against this exact executable.
+- **Mapped:** the correctly mapped PE is inspected through production scanners/resolvers. Entry point, TLS callbacks, game constructors and registered callbacks are **not executed**.
+- **Fixture:** compiled production readers/consumers run against deterministic synthetic boundaries; this is not gameplay.
+- **In-game:** a loaded game demonstrates the requested behavior. No new4014 in-game result is claimed. The earlier ASI opening its overlay/Ready state while reporting missing interfaces is negative evidence for that old artifact, not proof of the replacements.
+
+### 13.2 Current evidence matrix
+
+| Area | Integrated contract and result | Evidence / limitation |
+|---|---|---|
+| Version admission | Actual PE4014 reports `TU 2.07.01 (Active)`, supported. PE3700/4015 report unverified and unsupported; overlay remains available without gameplay hooks | Actual-resource/mapped and version fixture pass |
+| Combat | Just-window entry and damage-event/buff identity re-anchored; NoDead/status/protection offsets decoded from native fields | Native; no new in-game combat claim |
+| Timer and weather | Frame timer and rain/snow/dust getters recovered; current module roots derived from instructions | Native; gameplay speed/weather still needs live validation |
+| Inventory tables | Slots at table+18, u32 count+20, slot stride30, cached row+20; unique Item/Inventory/Group/String roots decoded in module | Native + mapped; resident heap rows require lifecycle validation |
+| Numeric fields | Inventory default/max0E/12; item stack10, cap32, tier3A, icons110, groups1F8, optional cooldown pointer1E0, respawn228; group order0E/icon10 | Named native deserializers; exact widths in [field evidence](work/compat-4014-info-fields.md) |
+| Authored Item/Character keys | Lowercase authored name → hash-indexed descriptor map+38 → **actual key** → separate numeric-key map+58 → row. Full canonical strings disambiguate hash collisions | Native + mapped registry profiles + compiled native-key fixtures; not `hash(name)==row._key` |
+| Native Add Item | Constructor, authority ID, planner, variant0 bucket routing, holder flag, five-argument bucket commit, free and destructor; both distinct validated holders required | Native + mapped callees; no raw4014 append/merge, fabricated ID or client-only success fallback; save persistence not live-tested |
+| Realm selectors | Heap20E and globals1FB are independently snapshotted; failed switches roll back, restore attempts both exact originals; native leaves use `__finally` | Compiled protected-page/rollback fixtures pass; TLS switching does not change an object's class |
+| Equipment identity | Client/Server/Common vtables come from three unique constructors, verified common-constructor crosscalls and owner+68 → sub+38 backlink | Native + mapped production profile + fixtures; no COL requirement or arbitrary table-shape fallback on4014 |
+| Equipment batch | `int* (comp,outErr,newWrapper,oldWrapper)`, entry140B1ED70. Wrappers select primary/fallback vectors; incomingF0, derivedE0, installedD0 rows | Native + mapped. Old14308B230 target is a different component operation and is rejected |
+| Equipment refresh | `int* (comp,outErr)`, entry140B30C20, owns owner lock and applies with empty old list. Changed client refinement/socket additions queue one game-thread call with owner/world/item/payload revalidation | Native + mapped; no fabricated batch calls, no removal scheduling, no blind retry. Addition without stacking is **not** established in game |
+| Travel | Four-argument native dispatch1407A2630; scene/area roots and typed getters pinned. Curated names use authored map+38 before actual-key numeric map+58 | Native + mapped + compiled catalog/queue fixtures; no in-game transition claim |
+| Nodes and labels | Node strideC0; alias20/level18; native transform141923E00 writes40bytes, translation at output1C. Area entry prefix8 gives name08/box10/sector2C | Native + fixtures including collisions, nonidentity transform boundary, invalid bounds and stale dispatch |
+| Deliberately disabled | Render-sun clamp, raw cloud/wind/fog nodes, pet-limit override with unproven native key67, immediate/deferred wrong trust-popup cave, unrecovered auth-pin/protection paths | Fail closed. Existing relationship polling is retained separately; no4014 in-game trust result is claimed |
+
+### 13.3 Identity and layout rules
+
+`row+0` is numeric on4014: InventoryInfo u16; ItemInfo, CharacterInfo, StringInfo and scene keys u32. It must not be dereferenced as an engine string. An authored-name hash is an index into a **different map**, not proof of the serialized key. Item/Character descriptor registries and scene-table authored maps preserve this distinction; exact canonical bytes are compared before accepting a mapped key.
+
+The equipment component route is `*(*(owner+0x68)+0x38)`, with `comp+8` back to that owner. Installed table is `comp+0xA0`, descriptor+8 data / +10 count, rowD0/tagC8. Constructor-derived class metadata may be cached; heap ownership and current item stamps may not. Empty-old refresh cannot subtract a socket effect after its old record has been erased.
+
+Modern travel strings use an8-byte wrapper → refcount object → first-qword character buffer. The localized32-byte name structs are a separate format. Actual destinations come from the native combined world/teleport-offset transform, not simply raw node+64. Scene descriptors carry numeric keys and separate authored-name mappings.
+
+### 13.4 Verification record
+
+| Check / artifact | Observed result | Evidence |
+|---|---|---|
+| Final normal ASI | `build-clean/Trinity.asi`, Release x64, resource version `1.4.4.0`, extended hooks OFF; **2,613,248 bytes**, SHA-256 **`C3B4F6F12B98EA61F8C2622C81E907A343F656EDF0A27D4FE6A4AF8228933676`**; PE link time **2026-12-12T18:01:08Z** | [Complete validation record](work/compat-4014-validation.md), [final link output](work/compat-4014-final-build.log) |
+| Initial focused fixtures | **5/5 passed**, exit0: `TrinityInfoTableTests`, `TrinityNativeInfoKeysTests`, `TrinityRealmFlagsTests`, `TrinityEquipmentTableTests`, `TrinityTravelCatalogTests` | [Fixture report](work/compat-4014-focused-tests.md), [output](work/compat-4014-focused-tests-first.log) |
+| Final production compilation and additional checks | ASI link succeeded; `TrinityDamagePolicyTests` and `TrinityInventoryScanTests` passed. The combined CTest command exited8 because the extracted character fixture lacked a production helper dependency; this was not an all-green invocation | [Build/check output](work/compat-4014-final-build.log) |
+| Character identity rerun | Actual helper/scanner dependency supplied without removing assertions; `TrinityCharacterIdentityTests` passed, **1/1**, exit0 | [Separate rerun output](work/compat-4014-character-identity-check.log) |
+| Actual version admission | Installed4014 resource reports supported TU2.07.01;3700/4015 are unverified/unsupported, exit0 | [Version output](work/compat-4014-version-check.log) |
+| Mapped production metadata | Unique roots, six recipe callees, three constructor-derived equipment vtables and exact authored registry profiles pass, exit0; game entry point/TLS/constructors/callbacks were not executed | [Mapped output](work/compat-4014-mapped-check.log) |
+
+**Eight distinct targeted suites ultimately passed**: five initial fixtures, two additional suites and the separately corrected character-identity rerun. This is **not** a full14-suite CTest result. Version and mapped-image checks are separate proof programs, not extra CTest suites.
+
+The binary was built directly with CMake. The user's existing `src/core/build_timestamp.h` string **`Nov 25 2026 09:09:54`** was intentionally preserved; it is **not** this artifact's validation/build time. Identify this build by its path, size, hash and PE link timestamp above, not that old in-menu string.
+
+No game launch, installation/deployment, save write or game-function execution occurred. These results establish compilation and their specific local contracts—not game-save persistence, Kuku Pot retrieval, material appearance, world transitions, native transaction atomicity or equipment effect non-stacking.
+
+### 13.5 Reproduction and evidence
+
+Build without packaging/deployment:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File Build_Trinity.ps1 -Configuration Release -BuildOnly
+ctest --test-dir build-clean --output-on-failure
+```
+
+The normal artifact is `build-clean/Trinity.asi`, extended hooks OFF. Omitting `-BuildOnly` also packages and attempts deployment.
+
+- [Named field and authored-key proof](work/compat-4014-info-fields.md)
+- [Equipment ABI, constructors and native callsites](work/compat-4014-equipment-findings.md)
+- [Travel root, transforms and area layout](work/compat-4014-travel-findings.md)
+- [Inventory integration boundaries](work/compat-4014-inventory-integration.md)
+
+Always use PE section mapping: `.sdata` RVA1000/raw400. Preferred VAs are evidence labels, never runtime heap pointers. A unique AOB requires native role/ABI proof; fields require individual named-reader proof rather than a uniform delta.
+
+### 13.6 Controlled identity and stamina root-cause follow-up
+
+The earlier mapped-profile result decoded **base** Character/Item descriptor vtables; native most-derived constructors and bounded read-only live registry observations prove the published types are different. `FindProfile` now binds the final derived vtable to the exact typed base constructor and registry callback, rejecting ambiguity rather than relaxing ownership. Character authored keys1/4/6 identify Kliff/Damian/Oongka through the actual map, never as arbitrary defaults. Actual production editor consumers were exercised for all three native identities and both realm components; only genuine client components pass the dye render-replica guard.
+
+The named native `StatusInfo` lookup proves `stamina` actual key1000026 maps to row/type25 on4014, while `mp` is26 and `breath`27. The player stamina policy now selects25 on this build, retaining earlier-version classification. Commit and periodic-pin regressions cover a reduced25 pool, normalized refill, stale/untracked rejection and excluded breath/thermal gauges.
+
+See the [focused report and current artifact links](work/controlled-identity-fix.md), [actual mapped/all-three consumer output](work/controlled-identity-consumer-proof.log), [three-test identity/stamina output](work/controlled-stamina-green.log) and [coordinated ASI build output](work/controlled-identity-build.log). Earlier artifact hashes and eight-suite results above remain historical, not results for this new binary. Read-only inspection of an already-running process is contract evidence, not execution or deployment of the new ASI. No new in-game visual, persistence or effect-stacking claim is made.
+
+
+### 13.7 Add Item request and realm-role repair
+
+The reported Acorn Mace failure was accepted without repeating the game action. Extracted production consumers reproduce the silent first-request failure: the render catalog warmed a `thread_local` authored-name snapshot, while the fresh game thread failed `KeyForType` before native creation. The snapshot is now shared, owned and SRW-protected; both queues preserve requests only while its bounded index is building, and invalid/stale/native errors still fail.
+
+Fresh read-only PID5268 evidence also identifies the manager holder as **server** and the old SAVE-labeled holder as **client**. Possessor D0/D8 are Kliff/Damian siblings within each realm, not a realm bridge. The dedicated 4014 create/Slot Size pair requires current manager membership, a live client-registry binding, native Server/Client equipment kinds, exact matching native character identity and holder/container backlinks. The user's enabled Slot Size setting now reaches those same two holders. Authority allocator counter1005590 equals both holders' observed maximum item ID; the client allocator counter is0, explaining why reversing the roles would still reject the issued ID. No live ID was allocated during inspection.
+
+See [full causal/native/fixture report](work/additem-fix.md), [bounded runtime evidence](work/additem-runtime-evidence.md), [allocator evidence](work/additem-allocator-evidence.json), [focused add checks](work/additem-green.log) and [unchanged catalog checks](work/additem-surface-check.log). Native entry points and five-argument bucket ABI were checked statically; fixtures execute production code with deterministic native boundaries, not the game. New-item usability, reconciliation and save/reload persistence remain untested in game; no deployment is implied.
+

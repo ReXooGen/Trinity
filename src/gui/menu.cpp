@@ -27,16 +27,13 @@
 #include "../game/item_names.h"
 #include "../hooks/xinput_hook.h"
 #include "../core/version_detect.h"
+#include "dlc_menu.h"
 
 namespace trinity::gui
 {
     // Top-level sections. Always visible as the tab strip; Q/E/Tab or LB/RB
-    // jump between them from anywhere, so nothing is ever more than a press
-    // or two away.
-    static const char* const kTabs[] = { "PLAYER", "INVENTORY", "TRAVEL", "WORLD", "SYSTEM" };
-    enum Tab { TabPlayer, TabInventory, TabTravel, TabWorld, TabSystem, TabCount };
-
-    static const char* KeyName(int vk);
+    // jump between them from anywhere.
+    enum Tab { TabPlayer, TabDlc, TabInventory, TabTravel, TabWorld, TabSystem, TabCount };
 
     bool WantsDraw()
     {
@@ -133,12 +130,8 @@ namespace trinity::gui
                    LOC("Natively triggers Perfect Parry and deflect counters whenever you guard against enemy attacks."));
         changed |= ui::Toggle(LOC("Easy Evade (Just Evade)"), &st.easyEvade,
                    LOC("Natively triggers Perfect Dodge slow-motion counters whenever you dodge in combat."));
-        if (ui::Toggle(LOC("No Bounty"), &st.noBounty,
-                       LOC("Crimes stop adding to your bounty or alerting faction guards (session-only, safe for save files).")))
-        {
-            game::Inventory::SetNoBounty(st.noBounty);
-            changed = true;
-        }
+        changed |= ui::Toggle(LOC("No Bounty"), &st.noBounty,
+                       LOC("Clears your current faction's bounty and active pursuit on the next game tick; blocks new crimes while enabled. Cleared bounties may persist in saves; disabling does not restore them."));
         changed |= ui::FloatOption(LOC("Outgoing Damage"), &st.dmgOutMult, 0.0f, 20.0f, 0.25f, 1.0f, "%.2fx",
                         LOC("Adjusts how much damage you deal to enemies."));
         changed |= ui::FloatOption(LOC("Incoming Damage"), &st.dmgInMult, 0.0f, 10.0f, 0.25f, 1.0f, "%.2fx",
@@ -1688,12 +1681,23 @@ namespace trinity::gui
     template <typename Index, typename RenderLabel, typename IconFor, typename OnSelect>
     static void RenderCategoryList(Index count, const char* targetMenu, const char* desc,
                                    Index* currentCat, char* filterBuf,
-                                   RenderLabel renderLabel, IconFor iconFor, OnSelect onSelect)
+                                   RenderLabel renderLabel, IconFor iconFor, OnSelect onSelect, int storage = -1)
     {
         for (Index i = 0; i < count; ++i)
         {
             char label[144];
             if (!renderLabel(i, label, sizeof(label))) continue;
+            const char* tab = nullptr;
+            if (strcmp(targetMenu, "invaddcat") == 0)
+                tab = game::Inventory::CatalogCategoryTab(static_cast<int>(i));
+            else if (strcmp(targetMenu, "invcat") == 0)
+                tab = game::Inventory::CategoryTab(storage, static_cast<int>(i));
+            if (tab && tab[0])
+            {
+                char qualified[sizeof(label)];
+                snprintf(qualified, sizeof(qualified), "%s / %s", LOC(tab), label);
+                snprintf(label, sizeof(label), "%s", qualified);
+            }
             if (ui::SubmenuItem(label, iconFor(i), targetMenu, desc))
             {
                 if (*currentCat != i)
@@ -2228,7 +2232,7 @@ namespace trinity::gui
                                    return true;
                                },
                                [](int c) { return game::Inventory::CategoryIcon(s_invStore, c); },
-                               [](int) {});
+                               [](int) {}, s_invStore);
             ui::End();
             return;
         }
@@ -2376,8 +2380,8 @@ namespace trinity::gui
         const int n = game::Inventory::CatalogCategoryCount();
         if (n == 0)
         {
-            ui::Option(LOC("Catalog unavailable"),
-                       LOC("The game's item table did not resolve, so there is nothing to add from."));
+            ui::Option(LOC("Preparing item catalog..."),
+                       LOC("Reading the game's resident item definitions in bounded slices. The complete list will appear when ready."));
             ui::End();
             return;
         }
@@ -3114,7 +3118,7 @@ namespace trinity::gui
     // Human-readable name for a Win32 virtual-key code (rebind row display).
     // The named cases cover keys GetKeyNameText renders poorly (or needs the
     // extended-key bit for); the fallback handles letters/digits/F-keys.
-    static const char* KeyName(int vk)
+    const char* KeyName(int vk)
     {
         switch (vk)
         {
@@ -3134,7 +3138,7 @@ namespace trinity::gui
         case VK_DIVIDE:   return "Num /";
         default: break;
         }
-        static char buf[32];
+        thread_local char buf[32];
         const UINT sc = MapVirtualKeyA(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
         if (sc && GetKeyNameTextA(static_cast<LONG>(sc << 16), buf, sizeof(buf)) > 0)
             return buf;
@@ -3145,7 +3149,7 @@ namespace trinity::gui
     // Human-readable name for an XInput button mask (plus the trigger
     // sentinel bits, State::kPadLTrigger/kPadRTrigger); a combo joins with
     // " + ".
-    static const char* PadMaskName(unsigned int mask)
+    const char* PadMaskName(unsigned int mask)
     {
         static const struct { unsigned int bit; const char* name; } kBtns[] = {
             { XINPUT_GAMEPAD_LEFT_SHOULDER,  "LB" },
@@ -3165,7 +3169,7 @@ namespace trinity::gui
             { kPadLTrigger,                  "LT" },
             { kPadRTrigger,                  "RT" },
         };
-        static char buf[96];
+        thread_local char buf[128];
         buf[0] = 0;
         for (const auto& b : kBtns)
             if (mask & b.bit)
@@ -3285,10 +3289,7 @@ namespace trinity::gui
         if (!capturing)
             return false;
 
-        // Resolve which field the active target writes and what the toast calls
-        // it. Only the Free Flight pad binds accept the analog-trigger
-        // sentinels - Menu Button is polled elsewhere (PollToggleCombo) purely
-        // off the real wButtons mask, so a trigger could never fire it.
+        // Capture menu combos with the same trigger bits used by PollToggleCombo.
         int*          keyField       = nullptr;
         unsigned int* padField       = nullptr;
         bool          padTriggersOk  = false;
@@ -3296,7 +3297,7 @@ namespace trinity::gui
         switch (s_capTarget)
         {
         case BindTarget::MenuKey:        keyField = &st.openKeyVk;           label = LOC("Menu key");               break;
-        case BindTarget::MenuPad:        padField = &st.openPadMask;         label = LOC("Menu button");            break;
+        case BindTarget::MenuPad:        padField = &st.openPadMask;         label = LOC("Menu button");            padTriggersOk = true; break;
         case BindTarget::MarkerKey:      keyField = &st.markerTeleportKeyVk; label = LOC("Marker Teleport key");   break;
         case BindTarget::MarkerPad:      padField = &st.markerTeleportPadMask; label = LOC("Marker Teleport button"); padTriggersOk = true; break;
         case BindTarget::FlyUpKey:       keyField = &st.flyUpKeyVk;          label = LOC("Fly Up key");             break;
@@ -3689,8 +3690,9 @@ namespace trinity::gui
         ImGuiIO& io = ImGui::GetIO();
 
         const char* const localizedTabs[] = {
-            LOC("PLAYER"), LOC("INVENTORY"), LOC("TRAVEL"), LOC("WORLD"), LOC("SYSTEM")
+            LOC("PLAYER"), LOC("DLC"), LOC("INVENTORY"), LOC("TRAVEL"), LOC("WORLD"), LOC("SYSTEM")
         };
+        static_assert(IM_ARRAYSIZE(localizedTabs) == TabCount);
         ui::SetTabs(localizedTabs, TabCount);
 
         // The menu is keyboard/d-pad driven and leaves the mouse to the game so
@@ -3734,8 +3736,18 @@ namespace trinity::gui
         LARGE_INTEGER qStage0{}, qStage1{}, qStage2{};
         QueryPerformanceCounter(&qStage0);
 
+        // End() can invalidate cur by changing the submenu stack.
+        static ULONGLONG s_lastStageLog = 0;
+        const ULONGLONG now = st.perfLogging ? GetTickCount64() : 0;
+        const bool logPage = st.perfLogging && now - s_lastStageLog >= 1000;
+        char page[128];
+        if (logPage)
+            snprintf(page, sizeof(page), "%s", *cur ? cur : "<root>");
+
         QueryPerformanceCounter(&qStage1);
-        if (!*cur)
+        if (ui::CurrentTab() == TabDlc)
+            RenderDlc(cur);
+        else if (!*cur)
         {
             switch (ui::CurrentTab())
             {
@@ -3788,17 +3800,12 @@ namespace trinity::gui
         else                              RenderPlayer();
 
         QueryPerformanceCounter(&qStage2);
+        if (logPage)
         {
-            static ULONGLONG s_lastStageLog = 0;
-            const ULONGLONG now = GetTickCount64();
-            if (st.perfLogging && now - s_lastStageLog >= 1000)
-            {
-                s_lastStageLog = now;
-                const double t0 = (qStage1.QuadPart - qStage0.QuadPart) * 1000.0 / core::TickMetrics::frequency;
-                const double t1 = (qStage2.QuadPart - qStage1.QuadPart) * 1000.0 / core::TickMetrics::frequency;
-                LOG_WARN("perf: render stages pre=%.2f ms page=%.2f ms (menu='%s')",
-                         t0, t1, cur && *cur ? cur : "<root>");
-            }
+            s_lastStageLog = now;
+            const double t0 = (qStage1.QuadPart - qStage0.QuadPart) * 1000.0 / core::TickMetrics::frequency;
+            const double t1 = (qStage2.QuadPart - qStage1.QuadPart) * 1000.0 / core::TickMetrics::frequency;
+            LOG_WARN("perf: render stages pre=%.2f ms page=%.2f ms (menu='%s')", t0, t1, page);
         }
     }
 }

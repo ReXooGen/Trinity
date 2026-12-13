@@ -55,8 +55,6 @@ namespace trinity::game
         static void SetActiveMount(int index);
         static int  GetActiveMount();
 
-        // Native EquipBatch access for triggering mesh/model updates
-        static void* GetEquipBatch();
         static void  TriggerEquipMeshRebuild(uintptr_t comp);
 
         // --- Equipped-slot snapshot (menu side; guarded reads only) ---------

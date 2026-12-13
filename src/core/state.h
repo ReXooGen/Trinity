@@ -13,6 +13,11 @@ namespace trinity
     constexpr unsigned int kPadLTrigger = 0x10000u; // Left Trigger
     constexpr unsigned int kPadRTrigger = 0x20000u; // Right Trigger
 
+    constexpr bool PadComboHeld(unsigned int buttons, unsigned int mask)
+    {
+        return mask != 0 && (buttons & mask) == mask;
+    }
+
     // Shared runtime state, accessed from the render thread (menu) and the
     // window thread (input). Simple scalars only - no locking needed for
     // these plain toggles.

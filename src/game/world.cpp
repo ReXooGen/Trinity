@@ -9,6 +9,7 @@
 #include "player.h"
 #include "inventory.h"
 #include "../mem/scanner.h"
+#include "../core/version_detect.h"
 #include "../mem/safe_memory.h"
 #include "../mem/hooks.h"
 #include "../core/logger.h"
@@ -151,6 +152,9 @@ namespace trinity::game
         // load) or if the global did not resolve - callers no-op on 0.
         uintptr_t ResolveTodManager()
         {
+            // The TU207 EnvManager virtual entity getter changed. The old
+            // env+0x60 time-manager field and hour/clamp layout are unverified.
+            if (core::GetGameVersion().revision >= 4014) return 0;
             // TU 2.04: the manager is the environment entity, EnvManager+0x60 (live-read:
             // current hour at +0x3B8 tracks the field clock, limits 0/24 follow it). The
             // old engine-global signature now lands on an unrelated image object.
@@ -408,8 +412,20 @@ namespace trinity::game
                     return env;
 
                 uintptr_t ws = 0;
-                mem::ReadPtr(env.entity + 0xF70, &ws);
-                if (ws < kMinPointer) return env;
+                if (core::GetGameVersion().revision >= 4014)
+                {
+                    // TU 2.07.01 intensity getters receive entity+0xF48.
+                    // Preserve that object without exposing unverified raw nodes.
+                    if (mem::ReadPtr(env.entity + 0xF48, &ws) && ws >= kMinPointer)
+                    {
+                        env.weatherState = ws;
+                        env.valid = true;
+                    }
+                    return env;
+                }
+
+                if (!mem::ReadPtr(env.entity + 0xF70, &ws) || ws < kMinPointer)
+                    return env;
 
                 env.weatherState = ws;
 
@@ -459,45 +475,55 @@ namespace trinity::game
         bool ok = true;
 
         uintptr_t funcEntry = 0;
-        const uintptr_t timerMatch = mem::FindPattern(kSig_FrameTimerBody);
-        if (timerMatch)
+        const bool tu207 = core::GetGameVersion().revision >= 4014;
+        if (tu207)
+            LOG_WARN("world: TU207 raw cloud/wind nodes and render time-of-day clamp are unverified and will not be written.");
+        const uintptr_t timerMatch207 = tu207 ? mem::FindPattern(kSig_FrameTimerBody_TU207) : 0;
+        if (timerMatch207)
         {
-            const uint8_t* b = reinterpret_cast<const uint8_t*>(timerMatch);
-            if (b[0] == 0x48 && b[1] == 0x8B && b[2] == 0xC4)
-            {
-                funcEntry = timerMatch; // Direct function entry
-            }
-            else
-            {
-                // Scan backwards up to 0x100 bytes for function prologue (48 8B C4)
-                for (uintptr_t p = timerMatch - 0x10; p >= timerMatch - 0x100; --p)
-                {
-                    const uint8_t* pb = reinterpret_cast<const uint8_t*>(p);
-                    if (pb[0] == 0x48 && pb[1] == 0x8B && pb[2] == 0xC4)
-                    {
-                        funcEntry = p;
-                        break;
-                    }
-                }
-            }
+            funcEntry = timerMatch207; // TU 2.07.01 signature is the native function entry.
         }
         else
         {
-            const uintptr_t legacyBody = mem::FindPattern(kSig_FrameTimerBody_Legacy);
-            if (legacyBody)
+            const uintptr_t timerMatch = mem::FindPattern(kSig_FrameTimerBody);
+            if (timerMatch)
             {
-                for (uintptr_t p = legacyBody - 0x10; p >= legacyBody - 0x100; --p)
+                const uint8_t* b = reinterpret_cast<const uint8_t*>(timerMatch);
+                if (b[0] == 0x48 && b[1] == 0x8B && b[2] == 0xC4)
                 {
-                    const uint8_t* pb = reinterpret_cast<const uint8_t*>(p);
-                    if (pb[0] == 0x48 && pb[1] == 0x8B && pb[2] == 0xC4)
+                    funcEntry = timerMatch; // Direct function entry
+                }
+                else
+                {
+                    // Scan backwards up to 0x100 bytes for function prologue (48 8B C4)
+                    for (uintptr_t p = timerMatch - 0x10; p >= timerMatch - 0x100; --p)
                     {
-                        funcEntry = p;
-                        break;
+                        const uint8_t* pb = reinterpret_cast<const uint8_t*>(p);
+                        if (pb[0] == 0x48 && pb[1] == 0x8B && pb[2] == 0xC4)
+                        {
+                            funcEntry = p;
+                            break;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                const uintptr_t legacyBody = mem::FindPattern(kSig_FrameTimerBody_Legacy);
+                if (legacyBody)
+                {
+                    for (uintptr_t p = legacyBody - 0x10; p >= legacyBody - 0x100; --p)
+                    {
+                        const uint8_t* pb = reinterpret_cast<const uint8_t*>(p);
+                        if (pb[0] == 0x48 && pb[1] == 0x8B && pb[2] == 0xC4)
+                        {
+                            funcEntry = p;
+                            break;
+                        }
                     }
                 }
             }
         }
-
         if (funcEntry)
         {
             g_frameTimerUpdateTarget = reinterpret_cast<void*>(funcEntry);
@@ -572,13 +598,16 @@ namespace trinity::game
         }
 
         // Dynamic weather intensity hooks (Rain, Snow, Dust)
-        mem::InstallHook("world: rain intensity", kSig_WeatherRain,
+        const char* rainSig = tu207 ? kSig_WeatherRain_TU207 : kSig_WeatherRain;
+        const char* snowSig = tu207 ? kSig_WeatherSnow_TU207 : kSig_WeatherSnow;
+        const char* dustSig = tu207 ? kSig_WeatherDust_TU207 : kSig_WeatherDust;
+        mem::InstallHook("world: rain intensity", rainSig,
                          "Rain control disabled", hkGetRainIntensity,
                          &oGetRainIntensity, &g_rainIntensityTarget);
-        mem::InstallHook("world: snow intensity", kSig_WeatherSnow,
+        mem::InstallHook("world: snow intensity", snowSig,
                          "Snow control disabled", hkGetSnowIntensity,
                          &oGetSnowIntensity, &g_snowIntensityTarget);
-        mem::InstallHook("world: dust intensity", kSig_WeatherDust,
+        mem::InstallHook("world: dust intensity", dustSig,
                          "Dust control disabled", hkGetDustIntensity,
                          &oGetDustIntensity, &g_dustIntensityTarget);
         if (!mem::InstallHook("world: wind pack", kSig_WindPack, "",
@@ -589,15 +618,15 @@ namespace trinity::game
                              &oWindPack, &g_windPackTarget);
         }
 
-        // Safe EnvManager pointer resolution for Atmosphere & Weather (Zero hooks)
+        // Safe EnvManager pointer resolution for Atmosphere & Weather.
         {
-            const uintptr_t envSig = mem::FindPattern(kSig_EnvManager);
-            if (envSig)
+            const char* envSig = tu207 ? kSig_EnvManager_TU207 : kSig_EnvManager;
+            const uintptr_t envMatch = mem::FindPattern(envSig);
+            if (envMatch)
             {
-                // The `mov rcx, cs:<pEnvManager>` IS the first instruction of
-                // the match (7 bytes: opcode + disp32) - resolving from +3
-                // produced garbage pointers on TU 2.00.
-                g_pEnvManager = mem::ResolveRipAt(envSig, kLen_EnvManager_Mov);
+                // The match begins at `mov rcx, cs:<pEnvManager>` (7-byte
+                // instruction); ResolveRipAt takes the displacement offset.
+                g_pEnvManager = mem::ResolveRipAt(envMatch, kLen_EnvManager_Mov);
                 if (g_pEnvManager >= kMinPointer)
                 {
                     LOG("world: safe EnvManager pointer resolved: 0x%llX", g_pEnvManager);
@@ -616,25 +645,17 @@ namespace trinity::game
     {
         const State& st = State::Get();
 
-        // Upkeep No Bounty state (apply once Player is in world, and refresh across map loads)
-        static int s_lastNoBounty = -1;
-        static bool s_lastPlayerReady = false;
-        const bool curReady = Player::Ready();
-        const int curNoBounty = st.noBounty ? 1 : 0;
-
-        if (curReady)
+        // Modern forgiveness needs a freshly validated owner/component/faction
+        // binding even while enabled across loads. Never invoke it from UI.
+        if (core::GetGameVersion().revision == 4014)
+            Inventory::SetNoBounty(st.noBounty);
+        else
         {
-            if (curNoBounty != s_lastNoBounty || !s_lastPlayerReady)
-            {
-                s_lastNoBounty = curNoBounty;
-                s_lastPlayerReady = true;
-                game::Inventory::SetNoBounty(st.noBounty);
-            }
-        }
-        else if (s_lastPlayerReady)
-        {
-            s_lastPlayerReady = false;
-            s_lastNoBounty = -1;
+            static int lastNoBounty = -1;
+            const int requested = st.noBounty ? 1 : 0;
+            if (!Player::Ready()) lastNoBounty = -1;
+            else if (requested != lastNoBounty && Inventory::SetNoBounty(st.noBounty))
+                lastNoBounty = requested;
         }
 
         // Game Speed is driven on the game thread inside hkFrameTimerUpdate seamlessly.

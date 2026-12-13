@@ -4,6 +4,7 @@
 
 #include <Windows.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -96,7 +97,7 @@ namespace trinity::ui
         }
 
         const ULONGLONG now = GetTickCount64();
-        if (r.activated)
+        if (r.activated && kind != RowKind::None)
         {
             s_flashMenu  = &ms;
             s_flashRow   = i;
@@ -885,10 +886,12 @@ namespace trinity::ui
         return fired;
     }
 
+    static void DrawColumns(const RowResult& r, const char* label, const char* value, bool choice);
+
     bool Combo(const char* label, int* index, const char* const* items,
-               int count, const char* desc)
+               int count, const char* desc, bool fitColumns)
     {
-        RowResult r       = RowBase(label, desc, RowKind::Choice);
+        RowResult r       = RowBase(fitColumns ? "" : label, desc, RowKind::Choice);
         bool      changed = false;
         if (count > 0)
         {
@@ -896,9 +899,61 @@ namespace trinity::ui
                 *index = 0;
             if (r.left)                  { *index = (*index - 1 + count) % count; changed = true; }
             if (r.right || r.activated)  { *index = (*index + 1) % count;         changed = true; }
-            DrawRowValue(r, items[*index], true);
+            if (fitColumns) DrawColumns(r, label, items[*index], true);
+            else DrawRowValue(r, items[*index], true);
         }
         return changed;
+    }
+
+    static void DrawColumns(const RowResult& r, const char* label, const char* value, bool choice)
+    {
+        if (!r.drawn) return;
+        const float size = g_fontBody->FontSize;
+        const float width = r.mx.x - r.mn.x - (choice ? 70.0f : 42.0f) * g_scale;
+        auto fit = [&](const char* text, float space, char (&out)[256]) -> const char* {
+            if (!text) return "";
+            const char* end = nullptr;
+            g_fontBody->CalcTextSizeA(size, space, 0, text, nullptr, &end);
+            if (!*end) return text;
+            const float dots = g_fontBody->CalcTextSizeA(size, FLT_MAX, 0, "...").x;
+            g_fontBody->CalcTextSizeA(size, space - dots, 0, text, nullptr, &end);
+            size_t n = static_cast<size_t>(end - text);
+            if (n > sizeof(out) - 4) n = sizeof(out) - 4;
+            while (n && (text[n] & 0xc0) == 0x80) --n;
+            memcpy(out, text, n);
+            memcpy(out + n, "...", 4);
+            return out;
+        };
+        char left[256], right[256];
+        const char* caption = fit(label, value && *value ? width * 0.53f : width, left);
+        const float used = g_fontBody->CalcTextSizeA(size, FLT_MAX, 0, caption).x;
+        DL()->AddText(g_fontBody, size, ImVec2(r.mn.x + 14.0f * g_scale, (r.mn.y + r.mx.y - size) * 0.5f),
+                      r.selected ? theme::TextBright : theme::Text, caption);
+        const char* shown = fit(value, width - used, right);
+        if (*shown) DrawRowValue(r, shown, choice);
+        if (r.selected && (caption == left || (choice && shown == right)))
+        {
+            // A clipped caption remains readable in the wrapped description.
+            char full[sizeof(g_selectedDesc) + 1];
+            const char* detail = !choice && *g_selectedDesc ? g_selectedDesc : value;
+            const int n = snprintf(full, sizeof(full), "%s: %s", label, detail ? detail : "");
+            if (n < 0) return;
+            size_t len = static_cast<size_t>(n);
+            if (len >= sizeof(g_selectedDesc))
+            {
+                len = sizeof(g_selectedDesc) - 4;
+                while (len && (full[len] & 0xc0) == 0x80) --len;
+                memcpy(full + len, "...", 4);
+                len += 3;
+            }
+            memcpy(g_selectedDesc, full, len + 1);
+        }
+    }
+
+    void InfoRow(const char* label, const char* value, const char* desc)
+    {
+        const RowResult r = RowBase("", desc ? desc : value, RowKind::None);
+        DrawColumns(r, label, value, false);
     }
 
     bool Submenu(const char* label, const char* id, const char* desc)
@@ -955,7 +1010,7 @@ namespace trinity::ui
         return r.activated;
     }
 
-    bool Search(char* buf, size_t cap, const char* desc)
+    bool Search(char* buf, size_t cap, const char* desc, bool utf8)
     {
         g_captureSeen = true;
 
@@ -991,9 +1046,15 @@ namespace trinity::ui
             if (g_nav.back)
             {
                 g_nav.back = false;
-                const size_t len = strlen(buf);
-                if (len > 0) { buf[len - 1] = 0; changed = true; }
-                else         CapEnd(buf);
+                size_t len = strlen(buf);
+                if (len)
+                {
+                    --len;
+                    while (utf8 && len && (buf[len] & 0xc0) == 0x80) --len;
+                    buf[len] = 0;
+                    changed = true;
+                }
+                else CapEnd(buf);
             }
 
             // Type-to-filter: feed every character the OS delivered this frame
@@ -1002,16 +1063,16 @@ namespace trinity::ui
             ImGuiIO& io = ImGui::GetIO();
             for (int i = 0; i < io.InputQueueCharacters.Size; ++i)
             {
-                const ImWchar c = io.InputQueueCharacters[i];
-                if (c >= 32 && c < 127) // ascii only for the filter
+                const unsigned c = io.InputQueueCharacters[i];
+                if (c < 32 || c == 127 || (!utf8 && c >= 128)) continue;
+                const size_t len = strlen(buf);
+                char encoded[5];
+                const size_t bytes = strlen(ImTextCharToUtf8(encoded, c));
+                if (bytes > 0 && len + bytes < cap)
                 {
-                    const size_t len = strlen(buf);
-                    if (len + 1 < cap)
-                    {
-                        buf[len]     = static_cast<char>(c);
-                        buf[len + 1] = 0;
-                        changed      = true;
-                    }
+                    memcpy(buf + len, encoded, bytes);
+                    buf[len + bytes] = 0;
+                    changed = true;
                 }
             }
             io.InputQueueCharacters.resize(0);
@@ -1034,7 +1095,18 @@ namespace trinity::ui
             const ImU32 col = typing      ? theme::TextBright
                             : buf[0]      ? theme::Accent
                             : r.selected  ? theme::TextBright : theme::TextDim;
-            DrawRowValue(r, text, false, col);
+            const char* visible = text;
+            if (utf8)
+            {
+                const float size = g_fontBody->FontSize;
+                const float width = g_width - 44 * g_scale - g_fontBody->CalcTextSizeA(size, FLT_MAX, 0, LOC("Search")).x;
+                while (*visible && g_fontBody->CalcTextSizeA(size, FLT_MAX, 0, visible).x > width)
+                {
+                    ++visible;
+                    while ((*visible & 0xc0) == 0x80) ++visible;
+                }
+            }
+            DrawRowValue(r, visible, false, col);
         }
         return changed;
     }
@@ -1289,6 +1361,7 @@ namespace trinity::ui
         while (n > 1)
         {
             --n;
+            while (n && (label[n] & 0xc0) == 0x80) --n;
             memcpy(probe, label, n);
             probe[n] = 0;
             if (g_fontBody->CalcTextSizeA(th, FLT_MAX, 0.0f, probe).x + dots <= availW)

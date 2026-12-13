@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include "../mem/safe_memory.h"
+#include "../mem/scanner.h"
 
 namespace trinity::game
 {
@@ -53,6 +55,111 @@ namespace trinity::game
         return kind;
     }
 
+    struct NativeEquipVtableProfile
+    {
+        uintptr_t image = 0;
+        size_t imageSize = 0;
+        uintptr_t client = 0, server = 0, common = 0;
+        bool valid = false;
+    };
+
+    namespace equipment_detail
+    {
+        inline bool InImage(uintptr_t address, size_t bytes, uintptr_t image, size_t size)
+        {
+            return image && size && image <= mem::kMaxPointer && size - 1 <= mem::kMaxPointer - image &&
+                address >= image && bytes <= size && address - image <= size - bytes;
+        }
+
+        inline bool Executable(uintptr_t address, uintptr_t image, size_t size)
+        {
+            MEMORY_BASIC_INFORMATION region{};
+            if (!InImage(address, 1, image, size) ||
+                !VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region)) ||
+                region.State != MEM_COMMIT || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+            const DWORD access = region.Protect & 0xFF;
+            return access == PAGE_EXECUTE || access == PAGE_EXECUTE_READ ||
+                access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY;
+        }
+
+        inline uintptr_t Relative(uintptr_t instruction, size_t displacement, size_t length,
+                                  uintptr_t image, size_t size)
+        {
+            uint32_t raw = 0;
+            if (!InImage(instruction, length, image, size) ||
+                displacement > length || sizeof(raw) > length - displacement ||
+                !mem::Read32(instruction + displacement, &raw)) return 0;
+            const int64_t target = static_cast<int64_t>(instruction + length) + static_cast<int32_t>(raw);
+            return target > 0 && InImage(static_cast<uintptr_t>(target), 1, image, size)
+                ? static_cast<uintptr_t>(target) : 0;
+        }
+
+        inline uintptr_t Unique(const char* pattern, uintptr_t image, size_t size)
+        {
+            struct Matches { uintptr_t address = 0; unsigned count = 0; } matches;
+            mem::FindPatternIf(pattern, {image, size}, [](uintptr_t address, void* context) {
+                auto& found = *static_cast<Matches*>(context);
+                found.address = address;
+                return ++found.count == 2;
+            }, &matches);
+            return matches.count == 1 && Executable(matches.address, image, size) ? matches.address : 0;
+        }
+    }
+
+    inline NativeEquipVtableProfile ResolveNativeEquipVtableProfile(uintptr_t image, size_t imageSize)
+    {
+        using namespace equipment_detail;
+        if (imageSize < 0x1000 || !InImage(image, imageSize, image, imageSize)) return {};
+        const uintptr_t client = Unique(kSig_EquipClientCtor_TU207, image, imageSize);
+        const uintptr_t server = Unique(kSig_EquipServerCtor_TU207, image, imageSize);
+        const uintptr_t common = Unique(kSig_EquipCommonCtor_TU207, image, imageSize);
+        if (!client || !server || !common || common - image < 0x12) return {};
+
+        // Both derived factories must invoke this very common constructor body.
+        const uintptr_t clientCtor = Relative(client + 3, 1, 5, image, imageSize);
+        const uintptr_t serverCtor = Relative(server + 3, 1, 5, image, imageSize);
+        uint8_t opcode = 0;
+        if (!clientCtor || clientCtor != serverCtor || !Executable(clientCtor, image, imageSize) ||
+            !mem::Read8(clientCtor, &opcode) || opcode != 0xE9 ||
+            Relative(clientCtor, 1, 5, image, imageSize) != common - 0x12) return {};
+
+        NativeEquipVtableProfile profile{image, imageSize,
+            Relative(client + kOff_EquipClientCtor_TU207_Lea, 3, 7, image, imageSize),
+            Relative(server + kOff_EquipServerCtor_TU207_Lea, 3, 7, image, imageSize),
+            Relative(common + kOff_EquipCommonCtor_TU207_Lea, 3, 7, image, imageSize), false};
+        if (!profile.client || !profile.server || !profile.common || profile.client == profile.server ||
+            profile.client == profile.common || profile.server == profile.common) return {};
+        for (uintptr_t vt : {profile.client, profile.server, profile.common})
+        {
+            if ((vt & 7) || !InImage(vt, 0x148, image, imageSize)) return {};
+            for (uintptr_t offset : {uintptr_t{0}, uintptr_t{8}, uintptr_t{0x10}, uintptr_t{0x140}})
+            {
+                uintptr_t member = 0, commonMember = 0;
+                if (!mem::ReadPtr(vt + offset, &member) || !Executable(member, image, imageSize)) return {};
+                if (offset && (!mem::ReadPtr(profile.common + offset, &commonMember) || member != commonMember))
+                    return {};
+            }
+        }
+        profile.valid = true;
+        return profile;
+    }
+
+    inline NativeEquipKind ReadEquipProfileKind(uintptr_t vt, uintptr_t image, size_t imageSize,
+                                               const NativeEquipVtableProfile& profile)
+    {
+        if (!profile.valid || profile.image != image || profile.imageSize != imageSize ||
+            !profile.client || !profile.server || !profile.common || profile.client == profile.server ||
+            profile.client == profile.common || profile.server == profile.common ||
+            !equipment_detail::InImage(profile.client, 0x148, image, imageSize) ||
+            !equipment_detail::InImage(profile.server, 0x148, image, imageSize) ||
+            !equipment_detail::InImage(profile.common, 0x148, image, imageSize) ||
+            !equipment_detail::InImage(vt, 0x148, image, imageSize)) return NativeEquipKind::Unknown;
+        if (vt == profile.client) return NativeEquipKind::Client;
+        if (vt == profile.server) return NativeEquipKind::Server;
+        if (vt == profile.common) return NativeEquipKind::Common;
+        return NativeEquipKind::Unknown;
+    }
+
     inline bool EquipmentOwnerLinked(uintptr_t comp)
     {
         uintptr_t owner = 0, sub = 0, back = 0;
@@ -61,12 +168,24 @@ namespace trinity::game
             mem::ReadPtr(sub + 0x38, &back) && back == comp;
     }
 
+    inline NativeEquipKind ReadNativeEquipKind(uintptr_t comp, uintptr_t image, size_t imageSize,
+                                              const NativeEquipVtableProfile& profile)
+    {
+        uintptr_t vt = 0;
+        if (!IsEquipmentPointer(comp) || !mem::ReadPtr(comp, &vt)) return NativeEquipKind::Unknown;
+        NativeEquipKind kind = ReadEquipVtableKind(vt, image, imageSize);
+        if (kind == NativeEquipKind::Unknown) kind = ReadEquipProfileKind(vt, image, imageSize, profile);
+        return kind != NativeEquipKind::Unknown && EquipmentOwnerLinked(comp) ? kind : NativeEquipKind::Unknown;
+    }
+
     inline NativeEquipKind ReadNativeEquipKind(uintptr_t comp, uintptr_t image, size_t imageSize)
     {
         uintptr_t vt = 0;
         if (!IsEquipmentPointer(comp) || !mem::ReadPtr(comp, &vt)) return NativeEquipKind::Unknown;
         const NativeEquipKind kind = ReadEquipVtableKind(vt, image, imageSize);
-        return kind != NativeEquipKind::Unknown && EquipmentOwnerLinked(comp) ? kind : NativeEquipKind::Unknown;
+        if (kind != NativeEquipKind::Unknown)
+            return EquipmentOwnerLinked(comp) ? kind : NativeEquipKind::Unknown;
+        return ReadNativeEquipKind(comp, image, imageSize, ResolveNativeEquipVtableProfile(image, imageSize));
     }
 
     inline NativeEquipKind GetNativeEquipKind(uintptr_t comp)
@@ -92,6 +211,12 @@ namespace trinity::game
         if (!found)
         {
             kind = ReadEquipVtableKind(vt, image, imageSize);
+            if (kind == NativeEquipKind::Unknown)
+            {
+                // Only constructor/code-derived module metadata is cached, never heap state.
+                static const NativeEquipVtableProfile profile = ResolveNativeEquipVtableProfile(image, imageSize);
+                kind = ReadEquipProfileKind(vt, image, imageSize, profile);
+            }
             cache[next++ % 32] = { vt, kind };
         }
         return kind != NativeEquipKind::Unknown && EquipmentOwnerLinked(comp) ? kind : NativeEquipKind::Unknown;
@@ -132,6 +257,13 @@ namespace trinity::game
         if (GetNativeEquipKind(comp) == NativeEquipKind::Unknown) return {};
         // TU 2.02 native dye/equipment paths use precisely +0xA0 / 0xD0 / +0xC8 (TU 2.04).
         // A different plausible field is not another supported native layout.
+        return ReadNativeEquipmentTableLayout(comp);
+    }
+
+    inline EquipTableDesc ReadNativeEquipmentTable(uintptr_t comp, uintptr_t image, size_t imageSize,
+                                                   const NativeEquipVtableProfile& profile)
+    {
+        if (ReadNativeEquipKind(comp, image, imageSize, profile) == NativeEquipKind::Unknown) return {};
         return ReadNativeEquipmentTableLayout(comp);
     }
 

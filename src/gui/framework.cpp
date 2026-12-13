@@ -299,6 +299,7 @@ namespace trinity::ui
             builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
             // Add all extra Chinese characters used in Trinity UI (including 辑, 镶, 嵌, 渊, 斗, 昼, 耀, etc.)
             builder.AddText("霓炫帧编辑装备精炼深渊符文镶嵌斗气落日耀橙矩阵翡翠赛博青蓝快捷键昼夜时间重置孔位个人仓库营地衣柜推进锁定加快减慢运行速度单手双手武器盾牌远程匕首头盔防具披风手套靴子项链戒指眼镜面具骑乘载具料理药水食材药材杂物书籍配方地图通缉令工具货币记忆钥匙封印文物机关控制库库罐诱饵贸易品未分类搜索输入");
+            builder.AddText(u8"憋拟浏缀"); // DLC captions
             builder.BuildRanges(&s_zhRanges);
         }
 
@@ -317,6 +318,7 @@ namespace trinity::ui
         {
             ImFontGlyphRangesBuilder builder;
             builder.AddRanges(io.Fonts->GetGlyphRangesJapanese());
+            builder.AddText(u8"梱");
             builder.BuildRanges(&s_jaRanges);
         }
 
@@ -327,6 +329,7 @@ namespace trinity::ui
             ImFontGlyphRangesBuilder builder;
             builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
             builder.AddRanges(io.Fonts->GetGlyphRangesCyrillic());
+            builder.AddText(u8"œ");
             // Add PlayStation controller text equivalents: ✖ (Cross), ◯ (Circle), ⬜ (Square), △ (Triangle)
             builder.AddText(u8"✖◯⬜△");
             builder.BuildRanges(&s_baseRanges);
@@ -522,14 +525,8 @@ namespace trinity::ui
         // The whole configured mask must be held (a single button when the mask
         // is one bit, or a combo like LB + D-Pad Down). A zero mask disables the
         // controller open entirely.
-        const WORD mask = static_cast<WORD>(State::Get().openPadMask);
-        bool held = false;
-        if (mask != 0)
-        {
-            XINPUT_STATE st;
-            if (PollPad(st))
-                held = (st.Gamepad.wButtons & mask) == mask;
-        }
+        const unsigned int mask = State::Get().openPadMask;
+        const bool held = mask && PadComboHeld(PadButtonsWithTriggers(), mask);
 
         const bool fired = held && !s_prev;
         s_prev = held;
@@ -552,7 +549,8 @@ namespace trinity::ui
         s_prevKey = keyDown;
 
         // Controller combo (already edge-triggered internally).
-        return keyEdge || PollToggleCombo();
+        const bool padEdge = PollToggleCombo();
+        return keyEdge || padEdge;
     }
 
     // Fires on press, then repeats while held (d-pad scrolling). g_padDownAt
@@ -599,6 +597,7 @@ namespace trinity::ui
 
     static ImGuiKey VkToImGuiKey(int vk)
     {
+        if (vk >= VK_F1 && vk <= VK_F24) return static_cast<ImGuiKey>(ImGuiKey_F1 + (vk - VK_F1));
         if (vk >= 'A' && vk <= 'Z') return static_cast<ImGuiKey>(ImGuiKey_A + (vk - 'A'));
         if (vk >= '0' && vk <= '9') return static_cast<ImGuiKey>(ImGuiKey_0 + (vk - '0'));
         switch (vk)
@@ -683,13 +682,11 @@ namespace trinity::ui
 
         auto keyOrVk = [&](ImGuiKey defaultKey, int customVk, bool repeat) -> bool
         {
+            if (!customVk) return false;
             bool res = key(defaultKey, repeat);
-            if (customVk > 0)
-            {
-                ImGuiKey k = VkToImGuiKey(customVk);
-                if (k != ImGuiKey_None && k != defaultKey)
-                    res |= key(k, repeat);
-            }
+            const ImGuiKey k = VkToImGuiKey(customVk);
+            if (k != ImGuiKey_None && k != defaultKey)
+                res |= key(k, repeat);
             return res;
         };
 
@@ -713,7 +710,7 @@ namespace trinity::ui
         }
 
         // ESC leaves text capture first, then acts as Back (End() closes the
-        // menu when Back fires at a tab root). INSERT always closes outright.
+        // menu when Back fires at a tab root).
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
         {
             anyKey = true;
@@ -755,41 +752,34 @@ namespace trinity::ui
                 s_lbHeld = false;
                 if (prevTabIsLB && !s_lbCombo) { g_nav.tabDelta = -1; padEvent = true; }
             }
-            if (!prevTabIsLB && st.navPrevTabPadMask != 0)
+            const auto pressed = [&](unsigned int mask) {
+                return PadComboHeld(curBtns, mask) && !PadComboHeld(s_prevBtns, mask);
+            };
+            if (!prevTabIsLB && pressed(st.navPrevTabPadMask))
             {
-                if ((curBtns & st.navPrevTabPadMask) && !(s_prevBtns & st.navPrevTabPadMask))
-                {
-                    g_nav.tabDelta = -1;
-                    padEvent = true;
-                }
+                g_nav.tabDelta = -1;
+                padEvent = true;
             }
 
-            // While LB is held it's a modifier - directional nav shouldn't navigate.
-            const bool dpadLive = !lb;
-            const unsigned int upMask    = st.navUpPadMask    ? st.navUpPadMask    : XINPUT_GAMEPAD_DPAD_UP;
-            const unsigned int downMask  = st.navDownPadMask  ? st.navDownPadMask  : XINPUT_GAMEPAD_DPAD_DOWN;
-            const unsigned int leftMask  = st.navLeftPadMask  ? st.navLeftPadMask  : XINPUT_GAMEPAD_DPAD_LEFT;
-            const unsigned int rightMask = st.navRightPadMask ? st.navRightPadMask : XINPUT_GAMEPAD_DPAD_RIGHT;
-            const unsigned int selMask   = st.navSelectPadMask   ? st.navSelectPadMask   : XINPUT_GAMEPAD_A;
-            const unsigned int backMask  = st.navBackPadMask     ? st.navBackPadMask     : XINPUT_GAMEPAD_B;
-            const unsigned int clrMask   = st.navClearPadMask    ? st.navClearPadMask    : XINPUT_GAMEPAD_X;
-            const unsigned int nextMask  = st.navNextTabPadMask  ? st.navNextTabPadMask  : XINPUT_GAMEPAD_RIGHT_SHOULDER;
+            // LB is a modifier unless it is part of the configured direction.
+            const auto direction = [&](unsigned int mask) {
+                return (!lb || (mask & XINPUT_GAMEPAD_LEFT_SHOULDER)) && PadComboHeld(curBtns, mask);
+            };
+            g_nav.up    |= RepeatHeld(0, direction(st.navUpPadMask));
+            g_nav.down  |= RepeatHeld(1, direction(st.navDownPadMask));
+            g_nav.left  |= RepeatHeld(2, direction(st.navLeftPadMask));
+            g_nav.right |= RepeatHeld(3, direction(st.navRightPadMask));
 
-            g_nav.up    |= RepeatHeld(0, dpadLive && (curBtns & upMask));
-            g_nav.down  |= RepeatHeld(1, dpadLive && (curBtns & downMask));
-            g_nav.left  |= RepeatHeld(2, dpadLive && (curBtns & leftMask));
-            g_nav.right |= RepeatHeld(3, dpadLive && (curBtns & rightMask));
-
-            if ((curBtns & selMask) && !(s_prevBtns & selMask))
+            if (pressed(st.navSelectPadMask))
             {
                 g_nav.select    = true;
                 g_nav.selectPad = true;
             }
-            if ((curBtns & backMask) && !(s_prevBtns & backMask))
+            if (pressed(st.navBackPadMask))
                 g_nav.back = true;
-            if ((curBtns & clrMask) && !(s_prevBtns & clrMask))
+            if (pressed(st.navClearPadMask))
                 g_nav.clear = true;
-            if ((curBtns & nextMask) && !(s_prevBtns & nextMask))
+            if (pressed(st.navNextTabPadMask))
                 g_nav.tabDelta = +1;
 
             if (curBtns & ~s_prevBtns)
@@ -852,6 +842,7 @@ namespace trinity::ui
     {
         if (!name) return Icon::None;
         if (!strcmp(name, "PLAYER") || !strcmp(name, LOC("PLAYER"))) return Icon::TabPlayer;
+        if (!strcmp(name, "DLC") || !strcmp(name, LOC("DLC"))) return Icon::TabDlc;
         if (!strcmp(name, "TRAVEL") || !strcmp(name, LOC("TRAVEL"))) return Icon::TabTravel;
         if (!strcmp(name, "INVENTORY") || !strcmp(name, LOC("INVENTORY"))) return Icon::TabItems;
         if (!strcmp(name, "WORLD") || !strcmp(name, LOC("WORLD"))) return Icon::TabWorld;
@@ -1060,36 +1051,37 @@ namespace trinity::ui
         dl->AddRectFilled(ImVec2(g_x, g_y), ImVec2(g_x + g_width, g_y + tabH), theme::BarBg);
         if (g_tabCount > 0)
         {
-            const float cw = g_width / static_cast<float>(g_tabCount);
-            float fz = g_fontBold->FontSize * 0.80f;
+            const float labelSize = g_fontBold->FontSize * 0.80f;
             const bool  mouseMoved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
 
-            // Dynamically scale down font if the tabs overflow the column width
+            // Fit the strip as a whole, so INVENTORY doesn't shrink every
+            // label while a short tab like DLC has unused space on both sides.
+            struct TabLayout { Icon icon; ImVec2 size; float gap, textWidth; };
+            TabLayout tabs[IM_ARRAYSIZE(g_tabNameStore)];
+            float available = g_width - g_tabCount * 8.0f * s;
+            float textWidth = 0.0f;
             for (int i = 0; i < g_tabCount; ++i)
             {
-                const Icon ic = TabIcon(g_tabNames[i]);
-                const float icoH = tabH * 0.52f;
-                const ImVec2 isz = ui::IconSize(ic, icoH);
-                const float igap = isz.x > 0.0f ? 6.0f * s : 0.0f;
-                const ImVec2 ts = g_fontBold->CalcTextSizeA(fz, FLT_MAX, 0.0f, g_tabNames[i]);
-                const float contentW = isz.x + igap + ts.x;
-                const float maxContentW = cw - 8.0f * s; // 4px padding each side
-                
-                if (contentW > maxContentW && ts.x > 0.0f)
-                {
-                    float availTextW = maxContentW - isz.x - igap;
-                    if (availTextW > 0.0f)
-                    {
-                        float newFz = fz * (availTextW / ts.x);
-                        if (newFz < fz) fz = newFz;
-                    }
-                }
+                auto& tab = tabs[i];
+                tab.icon = TabIcon(g_tabNames[i]);
+                tab.size = IconSize(tab.icon, tabH * 0.52f);
+                tab.gap = tab.size.x > 0.0f ? 4.0f * s : 0.0f;
+                tab.textWidth = g_fontBold->CalcTextSizeA(labelSize, FLT_MAX, 0.0f, g_tabNames[i]).x;
+                available -= tab.size.x + tab.gap;
+                textWidth += tab.textWidth;
             }
+            const float fit = textWidth > available ? available / textWidth : 1.0f;
+            const float fz = labelSize * fit;
+            const float padding = 8.0f * s + (available - textWidth * fit) / g_tabCount;
+            float left = g_x;
 
             for (int i = 0; i < g_tabCount; ++i)
             {
-                const ImVec2 mn(g_x + i * cw, g_y);
-                const ImVec2 mx(mn.x + cw, g_y + tabH);
+                const auto& tab = tabs[i];
+                const float width = tab.size.x + tab.gap + tab.textWidth * fit + padding;
+                const ImVec2 mn(left, g_y);
+                left = i + 1 == g_tabCount ? g_x + g_width : left + width;
+                const ImVec2 mx(left, g_y + tabH);
                 const bool   active = (i == g_tab);
                 const bool   hover  = io.MousePos.x >= mn.x && io.MousePos.x < mx.x &&
                                       io.MousePos.y >= mn.y && io.MousePos.y < mx.y;
@@ -1107,23 +1099,19 @@ namespace trinity::ui
                 }
 
                 const ImU32   fg = active ? theme::TextBright : hover ? theme::Text : theme::TextDim;
-                const ImVec2  ts = g_fontBold->CalcTextSizeA(fz, FLT_MAX, 0.0f, g_tabNames[i]);
 
                 // Category glyph (if loaded) sits left of the label; the whole
                 // icon+label group is centered in the tab.
-                const Icon   ic  = TabIcon(g_tabNames[i]);
-                const float  icoH = tabH * 0.52f;
-                const ImVec2 isz  = ui::IconSize(ic, icoH);
-                const float  igap = isz.x > 0.0f ? 6.0f * s : 0.0f;
-                float        gx   = mn.x + (cw - (isz.x + igap + ts.x)) * 0.5f;
+                const ImVec2 isz = tab.size;
+                float gx = mn.x + padding * 0.5f;
                 const float  midY = mn.y + tabH * 0.5f;
 
                 if (isz.x > 0.0f)
                 {
-                    ui::DrawIcon(dl, ic, ImVec2(gx, midY - isz.y * 0.5f),
+                    ui::DrawIcon(dl, tab.icon, ImVec2(gx, midY - isz.y * 0.5f),
                                  ImVec2(gx + isz.x, midY + isz.y * 0.5f),
                                  WithAlpha(IM_COL32_WHITE, active ? 1.0f : hover ? 0.85f : 0.55f));
-                    gx += isz.x + igap;
+                    gx += isz.x + tab.gap;
                 }
                 dl->AddText(g_fontBold, fz,
                             ImVec2(gx, mn.y + (tabH - fz) * 0.5f), fg, g_tabNames[i]);

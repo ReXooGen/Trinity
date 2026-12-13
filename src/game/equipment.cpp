@@ -43,10 +43,9 @@ namespace trinity::game
     {
         using namespace trinity::mem;
 
-        // Retained for older builds only. The TU 2.02 signature's native
-        // contract is unverified; that build must use normal engine recompute.
-        using EquipRefresh_t = void* (__fastcall*)(void*, int*);
-        EquipRefresh_t    g_refresh = nullptr; // sub_7C88A0
+        // Native empty-old reapplication; removal still requires a real old diff.
+        using EquipRefresh_t = int* (__fastcall*)(void*, int*);
+        EquipRefresh_t g_refresh = nullptr;
         std::atomic<bool> g_dirty{ false };
         std::atomic<uint64_t> g_snapshotEpoch{ 1 };
 
@@ -71,6 +70,154 @@ namespace trinity::game
             if (!IsValidCanonicalPtr(comp)) return false;
             const EquipTableDesc tbl = ReadEquipTableDesc(comp);
             return tbl.valid && tbl.count > 0 && tbl.count <= 64;
+        }
+
+        struct EffectRefreshRequest
+        {
+            struct ItemIdentity
+            {
+                int64_t instance = 0;
+                uint16_t type = 0, tag = 0;
+                uint16_t refinement = 0;
+                uint16_t socketGears[kNativeSocketMax]{};
+                uint8_t socketIndexes[kNativeSocketMax]{};
+                uintptr_t socketData = 0;
+                uint32_t socketCount = 0;
+                uint8_t unlocked = 0;
+                bool socketsValid = false;
+            };
+            uintptr_t component = 0, owner = 0, controlledOwner = 0;
+            EquipTableDesc table{};
+            ItemIdentity items[64]{};
+        };
+        constexpr size_t kMaxEffectRefreshes = 8;
+        std::mutex g_effectRefreshMutex;
+        EffectRefreshRequest g_effectRefreshes[kMaxEffectRefreshes]{};
+        size_t g_effectRefreshCount = 0;
+
+        void ClearEffectRefreshes()
+        {
+            std::lock_guard<std::mutex> lock(g_effectRefreshMutex);
+            g_effectRefreshCount = 0;
+        }
+
+        void QueueEffectRefresh(uintptr_t comp)
+        {
+            if (!g_refresh || !Player::Ready() || !IsNativeClientEquip(comp)) return;
+            EffectRefreshRequest request{};
+            request.component = comp;
+            request.table = ReadEquipTableDesc(comp);
+            request.controlledOwner = Player::GetControlledOwner();
+            if (!request.table.valid || !IsValidCanonicalPtr(request.controlledOwner) ||
+                !ReadPtr(comp + kOff_EquipComp_Owner, &request.owner)) return;
+            for (uint32_t i = 0; i < request.table.count; ++i)
+            {
+                const uintptr_t entry = request.table.array + i * request.table.stride;
+                if (!Read16(entry + kOff_InvSlot_TypeId, &request.items[i].type) ||
+                    !Read16(entry + request.table.tagOffset, &request.items[i].tag) ||
+                    !Read64(entry + kOff_ItemVal_InstanceId, &request.items[i].instance) ||
+                    !Read16(entry + kOff_ItemVal_RefineLevel, &request.items[i].refinement)) return;
+                const SocketLayout sockets = ReadSocketLayout(entry, 0x60);
+                auto& stamp = request.items[i];
+                stamp.socketsValid = sockets.valid;
+                if (sockets.valid)
+                {
+                    stamp.socketData = sockets.data;
+                    stamp.socketCount = sockets.size;
+                    stamp.unlocked = sockets.unlocked;
+                    for (uint32_t k = 0; k < sockets.size; ++k)
+                    {
+                        stamp.socketGears[k] = sockets.records[k].gear;
+                        stamp.socketIndexes[k] = sockets.records[k].index;
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lock(g_effectRefreshMutex);
+            for (size_t i = 0; i < g_effectRefreshCount; ++i)
+            {
+                if (g_effectRefreshes[i].component != comp) continue;
+                g_effectRefreshes[i] = request;
+                return;
+            }
+            if (g_effectRefreshCount < kMaxEffectRefreshes)
+                g_effectRefreshes[g_effectRefreshCount++] = request;
+        }
+
+        void ApplyEffectRefresh(const EffectRefreshRequest& request)
+        {
+            if (!g_refresh || Inventory::IsTransactionActive() ||
+                request.controlledOwner != Player::GetControlledOwner() ||
+                !IsNativeClientEquip(request.component)) return;
+            uintptr_t owner = 0;
+            const EquipTableDesc table = ReadEquipTableDesc(request.component);
+            if (!ReadPtr(request.component + kOff_EquipComp_Owner, &owner) || owner != request.owner ||
+                !table.valid || table.desc != request.table.desc || table.array != request.table.array ||
+                table.count != request.table.count) return;
+            for (uint32_t i = 0; i < table.count; ++i)
+            {
+                const uintptr_t entry = table.array + i * table.stride;
+                uint16_t type = 0, tag = 0, refinement = 0;
+                int64_t instance = 0;
+                if (!Read16(entry + kOff_InvSlot_TypeId, &type) || type != request.items[i].type ||
+                    !Read16(entry + table.tagOffset, &tag) || tag != request.items[i].tag ||
+                    !Read64(entry + kOff_ItemVal_InstanceId, &instance) ||
+                    instance != request.items[i].instance ||
+                    !Read16(entry + kOff_ItemVal_RefineLevel, &refinement) ||
+                    refinement != request.items[i].refinement) return;
+                const SocketLayout sockets = ReadSocketLayout(entry, 0x60);
+                const auto& stamp = request.items[i];
+                if (sockets.valid != stamp.socketsValid) return;
+                if (sockets.valid)
+                {
+                    if (sockets.data != stamp.socketData || sockets.size != stamp.socketCount ||
+                        sockets.unlocked != stamp.unlocked) return;
+                    for (uint32_t k = 0; k < sockets.size; ++k)
+                        if (sockets.records[k].gear != stamp.socketGears[k] ||
+                            sockets.records[k].index != stamp.socketIndexes[k]) return;
+                }
+            }
+            Inventory::RealmState previousRealm{};
+            if (!Inventory::SwitchRealm(0, previousRealm)) return;
+            __try
+            {
+                __try
+                {
+                    int err = 0;
+                    const int* result = g_refresh(reinterpret_cast<void*>(request.component), &err);
+                    if (result != &err || err != 0)
+                        LOG_WARN("equipment: native effect refresh rejected comp=%p error=%d.",
+                            reinterpret_cast<void*>(request.component), err);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                    LOG_WARN("equipment: native effect refresh faulted; not retrying an empty-old apply.");
+                }
+            }
+            __finally
+            {
+                if (!Inventory::RestoreRealm(previousRealm))
+                    LOG_WARN("equipment: failed to restore realm after native effect refresh.");
+            }
+        }
+
+        void PumpEffectRefreshes()
+        {
+            if (Inventory::IsTransactionActive()) return;
+            size_t remaining = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_effectRefreshMutex);
+                remaining = g_effectRefreshCount;
+            }
+            while (remaining--)
+            {
+                EffectRefreshRequest request{};
+                {
+                    std::lock_guard<std::mutex> lock(g_effectRefreshMutex);
+                    if (!g_effectRefreshCount) break;
+                    request = g_effectRefreshes[--g_effectRefreshCount];
+                }
+                ApplyEffectRefresh(request);
+            }
         }
 
         // rootIdx permits unidentified gear only on a trusted per-character root.
@@ -519,9 +666,8 @@ namespace trinity::game
             }, &ctx, typeId);
 
             // 3. Server Realm (Equip Comp + Mirrors) with RealmFlag = 1
-            uint8_t oldFlag = 0;
-            const uintptr_t flagAddr = Inventory::RealmFlagAddress(&oldFlag);
-            if (flagAddr && Inventory::WriteRealmFlags(flagAddr, 1))
+            Inventory::RealmState previousRealm{};
+            if (Inventory::SwitchRealm(1, previousRealm))
             {
                 const uintptr_t serverC = ServerComp();
                 if (serverC)
@@ -575,7 +721,7 @@ namespace trinity::game
                     *(c->ok) |= WriteSocketToEntry(slot, c->idx, c->gear, c->expected);
                 }, &ctx, typeId);
 
-                Inventory::WriteRealmFlags(flagAddr, oldFlag);
+                Inventory::RestoreRealm(previousRealm);
             }
 
             return ok;
@@ -611,6 +757,8 @@ namespace trinity::game
             bool changedThisVisit = false;
             bool hadWrites = false;
             bool boundSelection = false; // UI request also expires on selection change
+            bool effectRefreshNeeded = false;
+            uintptr_t clientRefreshComponent = 0;
         };
 
         constexpr size_t kMaxRefineRequests = 64; // includes a complete RefineAll batch
@@ -802,7 +950,7 @@ namespace trinity::game
                 LOG("equipment: edit targets op=%d char=%d tag=%u source=%p kind=%d clientReplica=%p candidates=%d",
                     static_cast<int>(req.edit), req.charIndex, req.tag, reinterpret_cast<void*>(req.component),
                     static_cast<int>(GetNativeEquipKind(req.component)), reinterpret_cast<void*>(replica), count);
-            auto writeEntry = [&](uintptr_t entry) {
+            auto writeEntry = [&](uintptr_t entry, bool refreshEffects) {
                 if (!entry || Inventory::IsTransactionActive()) return false;
                 switch (req.edit)
                 {
@@ -814,6 +962,7 @@ namespace trinity::game
                     if (!WritableDataRange(entry, kOff_ItemVal_RefineLevel + sizeof(uint16_t)) ||
                         !Write16(entry + kOff_ItemVal_RefineLevel, req.level)) return false;
                     req.changedThisVisit = true;
+                    req.effectRefreshNeeded |= refreshEffects;
                     return Read16(entry + kOff_ItemVal_RefineLevel, &level) && level == req.level;
                 }
                 case EquipmentEdit::Socket:
@@ -837,6 +986,8 @@ namespace trinity::game
                     // Even a partial failed write needs a display refresh, but
                     // repeated readback of unchanged data must not invalidate UI.
                     req.changedThisVisit = true;
+                    if (refreshEffects && req.edit == EquipmentEdit::Socket && req.gear != kSock_Empty)
+                        req.effectRefreshNeeded = true;
                     if (req.edit == EquipmentEdit::Socket) return WriteSocketToEntry(entry, req.socket, req.gear);
                     if (req.edit == EquipmentEdit::Unlock) return OpenAllSockets(entry, req.level);
                     return EmptyAllSockets(entry);
@@ -847,17 +998,19 @@ namespace trinity::game
             // Revalidate after bounded discovery; no cached replica authorizes writes.
             if (!RefineStampCurrent(req, comps, count)) return false;
             req.reason = "source-write-failed";
-            if (!writeEntry(req.entry)) return false;
+            if (!writeEntry(req.entry, IsNativeClientEquip(req.component))) return false;
             req.hadWrites = true;
             bool clientWritten = false, serverWritten = false;
             for (int i = 0; i < count; ++i)
             {
                 if (!RefineStampCurrent(req, comps, count)) return false;
                 const uintptr_t entry = MatchingRefineEntry(comps[i], req);
-                if (!entry || (entry != req.entry && !writeEntry(entry))) continue;
+                if (!entry || (entry != req.entry && !writeEntry(entry, IsNativeClientEquip(comps[i])))) continue;
                 ++*componentWrites;
                 const NativeEquipKind kind = GetNativeEquipKind(comps[i]);
                 clientWritten |= kind == NativeEquipKind::Client;
+                if (kind == NativeEquipKind::Client)
+                    req.clientRefreshComponent = comps[i];
                 serverWritten |= kind == NativeEquipKind::Server;
             }
             req.clientVerified = clientWritten;
@@ -906,7 +1059,7 @@ namespace trinity::game
                         !scan.BucketCurrent() || !RefineStampCurrent(req, comps, count) ||
                         !WritableDataRange(slot, kOff_ItemVal_RefineLevel + sizeof(uint16_t))) return false;
                     req.reason = "holder-write-failed";
-                    if (!writeEntry(slot)) return false;
+                    if (!writeEntry(slot, false)) return false;
                     ++state.matches;
                     req.reason = "holder-read-failed";
                     return true;
@@ -1062,9 +1215,8 @@ namespace trinity::game
             }, &ctx, typeId);
 
             // 3. Server Realm
-            uint8_t oldFlag = 0;
-            const uintptr_t flagAddr = Inventory::RealmFlagAddress(&oldFlag);
-            if (flagAddr && Inventory::WriteRealmFlags(flagAddr, 1))
+            Inventory::RealmState previousRealm{};
+            if (Inventory::SwitchRealm(1, previousRealm))
             {
                 const uintptr_t serverC = ServerComp();
                 if (serverC) openOnEntry(FindEntryByTag(serverC, tag));
@@ -1108,7 +1260,7 @@ namespace trinity::game
                     *(c->ok) |= OpenAllSockets(slot, c->maxSock, c->expected);
                 }, &ctx, typeId);
 
-                Inventory::WriteRealmFlags(flagAddr, oldFlag);
+                Inventory::RestoreRealm(previousRealm);
             }
 
             return ok;
@@ -1170,9 +1322,8 @@ namespace trinity::game
             }, &ctx, typeId);
 
             // 3. Server Realm
-            uint8_t oldFlag = 0;
-            const uintptr_t flagAddr = Inventory::RealmFlagAddress(&oldFlag);
-            if (flagAddr && Inventory::WriteRealmFlags(flagAddr, 1))
+            Inventory::RealmState previousRealm{};
+            if (Inventory::SwitchRealm(1, previousRealm))
             {
                 const uintptr_t serverC = ServerComp();
                 if (serverC) emptyOnEntry(FindEntryByTag(serverC, tag));
@@ -1216,7 +1367,7 @@ namespace trinity::game
                     *(c->ok) |= EmptyAllSockets(slot, c->expected);
                 }, &ctx, typeId);
 
-                Inventory::WriteRealmFlags(flagAddr, oldFlag);
+                Inventory::RestoreRealm(previousRealm);
             }
 
             return ok;
@@ -1515,8 +1666,15 @@ namespace trinity::game
                 {
                     if (req.changedThisVisit) InvalidateSnapshot();
                     SyncSlotToProfile(req.charIndex, req.tag, req.component);
-                    // Both realms now hold the edit; rebuild its effects on the next pump.
-                    g_dirty.store(true, std::memory_order_release);
+                    // Queue only one native reapplication after this edit, never
+                    // an empty-old refresh for a removal or an unchanged retry.
+                    if (core::GetGameVersion().revision >= 4014)
+                    {
+                        if (req.effectRefreshNeeded && req.clientRefreshComponent)
+                            QueueEffectRefresh(req.clientRefreshComponent);
+                    }
+                    else
+                        g_dirty.store(true, std::memory_order_release);
                     g_editState.store(Equipment::EditState::Synced, std::memory_order_release);
                     LOG("equipment: edit synced op=%d char=%d tag=%u type=%u instance=0x%llX value=%u components=%d holders=%d (client/server verified; native effects deferred).",
                         static_cast<int>(req.edit), req.charIndex, req.tag, req.typeId, static_cast<unsigned long long>(req.instanceId),
@@ -2160,12 +2318,15 @@ namespace trinity::game
             g_profileStopping = false;
         }
         ClearRefineRequests();
+        ClearEffectRefreshes();
         InvalidateSnapshot();
         g_refresh = nullptr;
         const uint16_t revision = core::GetGameVersion().revision;
         if (revision >= 3400)
         {
-            const auto refresh = mem::FindAllMatches(kSig_EquipEffectRefresh_TU204, 2);
+            const char* signature = revision >= 4014
+                ? kSig_EquipEffectRefresh_TU207 : kSig_EquipEffectRefresh_TU204;
+            const auto refresh = mem::FindAllMatches(signature, 2);
             if (refresh.size() == 1)
             {
                 g_refresh = reinterpret_cast<EquipRefresh_t>(refresh[0]);
@@ -2211,6 +2372,7 @@ namespace trinity::game
         InvalidateSnapshot();
         g_refresh = nullptr;
         g_dirty.store(false, std::memory_order_release);
+        ClearEffectRefreshes();
     }
 
     bool Equipment::Ready()
@@ -2231,7 +2393,17 @@ namespace trinity::game
     void Equipment::ForceRefresh()
     {
         InvalidateSnapshot();
-        g_dirty.store(true, std::memory_order_release);
+        if (core::GetGameVersion().revision < 4014)
+            g_dirty.store(true, std::memory_order_release);
+    }
+
+    void Equipment::TriggerEquipEffectRefresh(uintptr_t targetComp)
+    {
+        if (!targetComp) targetComp = ClientComp();
+        if (core::GetGameVersion().revision >= 4014)
+            QueueEffectRefresh(targetComp);
+        else if (IsNativeClientEquip(targetComp) && CompValid(targetComp))
+            g_dirty.store(true, std::memory_order_release);
     }
 
     bool Equipment::EditsPersist()
@@ -2515,9 +2687,8 @@ namespace trinity::game
         const uintptr_t scomp = ServerComp();
         if (scomp && scomp != comp)
         {
-            uint8_t oldFlag = 0;
-            const uintptr_t flagAddr = Inventory::RealmFlagAddress(&oldFlag);
-            if (flagAddr && Inventory::WriteRealmFlags(flagAddr, 1))
+            Inventory::RealmState previousRealm{};
+            if (Inventory::SwitchRealm(1, previousRealm))
             {
                 const EquipTableDesc stbl = ReadEquipTableDesc(scomp);
                 if (stbl.valid)
@@ -2525,7 +2696,7 @@ namespace trinity::game
                     for (uint32_t s = 0; s < stbl.count; ++s)
                         repairEntry(stbl.array + static_cast<uintptr_t>(s) * stbl.stride);
                 }
-                Inventory::WriteRealmFlags(flagAddr, oldFlag);
+                Inventory::RestoreRealm(previousRealm);
             }
         }
 
@@ -2612,9 +2783,8 @@ namespace trinity::game
         if (!stampItem(entry)) return false;
 
         // 2. Server Realm Mirror
-        uint8_t oldFlag = 0;
-        const uintptr_t flagAddr = Inventory::RealmFlagAddress(&oldFlag);
-        if (flagAddr && Inventory::WriteRealmFlags(flagAddr, 1))
+        Inventory::RealmState previousRealm{};
+        if (Inventory::SwitchRealm(1, previousRealm))
         {
             const uintptr_t scomp = ServerComp(charIdx);
             if (scomp)
@@ -2622,7 +2792,7 @@ namespace trinity::game
                 const uintptr_t se = FindEntryByTag(scomp, tag);
                 if (se) stampItem(se);
             }
-            Inventory::WriteRealmFlags(flagAddr, oldFlag);
+            Inventory::RestoreRealm(previousRealm);
         }
 
         if (const uintptr_t profC = ProfileComp(charIdx))
@@ -2634,6 +2804,8 @@ namespace trinity::game
         SyncSlotToProfile(charIdx, tag);
 
         ForceRefresh();
+        if (core::GetGameVersion().revision >= 4014)
+            TriggerEquipEffectRefresh(comp);
 
         const char* charName = CharacterName(charIdx);
         char itemName[64] = "";
@@ -2703,30 +2875,27 @@ namespace trinity::game
         EnsureSnapshot();
     }
 
-    // Game-thread refinement queue and optional older-build effect upkeep.
+    // Native calls are drained only by the game-thread driver.
     void Equipment::Tick()
     {
-        // 2.04.03 (3460): the per-frame upkeep below the executor (snapshot
-        // hint pump, durability auto-repair, dirty-flag effect rebuild)
-        // walks moved structures and costs 4-5 ms per pass - it stays gated
-        // until the 3460 re-derivation. The queued-edit executor above runs
-        // on every revision. The equipment menu still works on demand
-        // through its own locked paths.
         PumpEquipProfileSave();
         if (!Player::Ready())
         {
             ClearRefineRequests();
+            ClearEffectRefreshes();
+            g_dirty.store(false, std::memory_order_release);
             g_snapshotReadyHint.store(false, std::memory_order_release);
             return;
         }
-        // 3460: the queued-edit executor stays live - it is event-driven
-        // (16 ms pump, empty-queue early-out) and its guarded component
-        // walks are the same paths the menus already use on demand. Gating
-        // it left every socket/refine edit Pending forever. What remains
-        // gated below is the per-frame upkeep: the snapshot hint pump, the
-        // durability auto-repair, and the dirty-flag effect rebuild, whose
-        // native equip-refresh walks moved structures on 2.04.03.
-        if (core::GetGameVersion().revision >= 3460)
+        const uint16_t revision = core::GetGameVersion().revision;
+        if (revision >= 4014)
+        {
+            ProcessPendingRefines();
+            PumpEffectRefreshes();
+            return;
+        }
+        // Preserve the historical upkeep gate on builds without the TU207 ABI.
+        if (revision >= 3460)
         {
             ProcessPendingRefines();
             return;
@@ -2754,7 +2923,6 @@ namespace trinity::game
         // cannot establish item ownership after reload; native saves own the data.
 
         if (!g_dirty.exchange(false, std::memory_order_acq_rel)) return;
-        const uint16_t revision = core::GetGameVersion().revision;
         if (revision >= 2800 && revision < 3400) return;
         if (!g_refresh) return;
 

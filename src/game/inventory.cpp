@@ -12,13 +12,18 @@
 #include <unordered_map>
 #include <algorithm>
 #include <thread>
+#include <string>
+#include <chrono>
 
 #include <MinHook.h>
+#include <intrin.h>
 
 #include "offsets.h"
 #include "player.h"
 #include "equipment.h"
 #include "equipment_table.h"
+#include "actor_registry.h"
+#include "info_table.h"
 #include "native_character_identity.h"
 #include "dye.h"
 #include "item_names.h"
@@ -85,6 +90,11 @@ namespace trinity::game
                                                      void* placement, uint16_t slotIdx,
                                                      uint16_t pad, void* vec1, void* vec2);
         using CommitPlacement4_t = void*(__fastcall*)(void* holder, int* err, void* placement, uint16_t slotIdx);
+        using CommitPlacement207_t = void*(__fastcall*)(void* bucket, int* err, void* placement,
+                                                       uint16_t slotIdx, uint8_t holderFlag);
+        using HolderPlacementFlag_t = uint8_t(__fastcall*)(void* holder);
+        using BucketTypeForItem_t = void*(__fastcall*)(void* holder, uint16_t* out,
+                                                      uint16_t typeId, uint8_t variant);
         using FreePlacements_t  = void(__fastcall*)(void* vec);
         using ItemValueDtor_t   = void(__fastcall*)(void* itemVal);
         GetItemQty_t      oGetItemQty      = nullptr;
@@ -96,6 +106,9 @@ namespace trinity::game
         ItemValueCtor_t   oItemValueCtor   = nullptr;
         CommitPlacement_t oCommitPlacement = nullptr;
         CommitPlacement4_t oCommitPlacement4 = nullptr;
+        CommitPlacement207_t oCommitPlacement207 = nullptr;
+        HolderPlacementFlag_t oHolderPlacementFlag = nullptr;
+        BucketTypeForItem_t oBucketTypeForItem = nullptr;
         FreePlacements_t  oFreePlacements  = nullptr;
         ItemValueDtor_t   oItemValueDtor   = nullptr;
         void*          g_qtyTarget   = nullptr;
@@ -263,23 +276,26 @@ namespace trinity::game
 
         void EnsureTablesResolved();
 
+        bool ModernInfo() { return core::GetGameVersion().revision == 4014; }
+        uintptr_t ItemCapOffset() { return ModernInfo() ? kOff_ItemDef_ApplyMaxStackCap_TU207 : kOff_ItemDef_ApplyMaxStackCap; }
+        uintptr_t InventoryDefaultOffset() { return ModernInfo() ? kOff_InvDef_DefaultSlots_TU207 : kOff_InvDef_DefSlots; }
+        uintptr_t InventoryMaxOffset() { return ModernInfo() ? kOff_InvDef_MaxSlots_TU207 : kOff_InvDef_MaxSlots; }
+        bool InventoryWritesAllowed()
+        {
+            const auto& version = core::GetGameVersion();
+            return version.isSupported && version.revision <= 4014;
+        }
+        std::atomic<uint64_t> g_authoredItemEpoch{1};
+
         // Resolve a def pointer out of one of the shared-layout "*info" tables.
         bool DefForRow(uintptr_t tableGlobal, uint16_t row, uintptr_t* out)
         {
             if (!tableGlobal) return false;
             uintptr_t table = 0;
             if (!ReadPtr(tableGlobal, &table) || table < kMinPointer) return false;
-            uint32_t count = 0;
-            if (!Read32(table + kOff_ItemTable_Count, &count) || row >= count) return false;
-            uintptr_t defs = 0;
-            // Try +0x58 (TU 1.17 - 1.18+ modern) first, else +0x50 (TU 1.10 - 1.16 legacy)
-            if (!ReadPtr(table + 0x58, &defs) || defs < kMinPointer)
-            {
-                if (!ReadPtr(table + 0x50, &defs) || defs < kMinPointer)
-                    return false;
-            }
-            uintptr_t def = 0;
-            if (!ReadPtr(defs + static_cast<uintptr_t>(row) * 8, &def)) return false;
+            InfoTableView view{};
+            if (!ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014)) return false;
+            const uintptr_t def = view.Row(row);
             if (def < kMinPointer) return false;
             *out = def;
             return true;
@@ -296,12 +312,149 @@ namespace trinity::game
             return ReadCString(buf, out, n);
         }
 
+        // Build an owned name snapshot once per published-map/table binding.
+        // This avoids reverse-scanning every authored node for each catalog row.
+        bool ModernItemKey(uint32_t key, char* out, size_t n, bool* pending = nullptr)
+        {
+            using namespace info_keys_detail;
+            if (pending) *pending = false;
+            if (!out || !n) return false;
+            out[0] = 0;
+            struct Binding { uintptr_t entry = 0, owner = 0; NameMap map{}; };
+            struct Name { uint32_t key = 0, order = 0; size_t binding = 0; NameNode node{}; std::string text; };
+            struct Snapshot
+            {
+                Registry registry{};
+                uintptr_t table = 0, rows = 0;
+                uintptr_t worldOwner = 0;
+                uint32_t count = 0;
+                std::vector<Binding> bindings;
+                std::vector<Name> names;
+                bool valid = false;
+                bool building = false;
+                uint32_t registration = 0, nodeIndex = 0;
+                ULONGLONG lastSlice = 0;
+            };
+            // Catalog and native requests run on different threads. Publish one
+            // owned snapshot, not a second cold cache on the game thread.
+            static SRWLOCK lock = SRWLOCK_INIT;
+            AcquireSRWLockExclusive(&lock);
+            struct Unlock { SRWLOCK* lock; ~Unlock() { ReleaseSRWLockExclusive(lock); } } unlock{&lock};
+            static Snapshot cache;
+            const auto& profile = Profile(InfoKeyTable::Item);
+            const auto hash = NativeHash();
+            Registry registry{};
+            uintptr_t table = 0;
+            InfoTableView rows{};
+            if (!hash || !ReadRegistry(profile, registry) || !ReadPtr(g_itemTableGlobal, &table) ||
+                !ReadInfoTable(table, rows, true)) { cache.valid = false; cache.building = false; return false; }
+            bool current = (cache.valid || cache.building) && cache.registry.array == registry.array && cache.registry.count == registry.count &&
+                cache.table == table && cache.rows == rows.rows && cache.count == rows.count &&
+                cache.worldOwner == Player::GetControlledOwner();
+            if (current)
+                for (const auto& binding : cache.bindings)
+                    if (!SameRegistry(profile, registry, binding.entry, binding.owner) || !SameMap(binding.map))
+                    { current = false; break; }
+            if (!current)
+            {
+                cache.valid = false;
+                cache.names.clear(); cache.bindings.clear();
+                cache.registration = 0; cache.nodeIndex = 0; cache.building = true; cache.lastSlice = 0;
+                cache.registry = registry; cache.table = table; cache.rows = rows.rows; cache.count = rows.count;
+                cache.worldOwner = Player::GetControlledOwner();
+            }
+            if (!cache.valid)
+            {
+                const ULONGLONG now = GetTickCount64();
+                if (cache.lastSlice && now - cache.lastSlice < 16)
+                { if (pending) *pending = true; return false; }
+                cache.lastSlice = now;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+                uint32_t order = static_cast<uint32_t>(cache.names.size());
+                for (uint32_t r = cache.registration; r < registry.count; ++r)
+                {
+                    const uintptr_t entry = registry.array + size_t{r} * 0x20;
+                    uintptr_t owner = 0, callback = 0, vtable = 0;
+                    if (!ReadPtr(entry, &owner) || !ReadPtr(entry + 8, &callback) || callback != profile.callback ||
+                        !ReadPtr(owner, &vtable) || vtable != profile.ownerVtable) return false;
+                    NameMap map{};
+                    uint32_t count = 0;
+                    if (!Read32(owner + 0x3C, &count)) return false;
+                    if (!count) return false;
+                    if (!ReadMap(owner, map)) return false;
+                    const size_t binding = r;
+                    if (cache.bindings.size() == r)
+                    {
+                        if (cache.names.size() + map.count > kMaxEntries) return false;
+                        cache.bindings.push_back({entry, owner, map});
+                        cache.names.reserve(cache.names.size() + map.count);
+                    }
+                    for (uint32_t i = cache.nodeIndex; i < map.count; ++i)
+                    {
+                        if (i != cache.nodeIndex && std::chrono::steady_clock::now() >= deadline)
+                        {
+                            cache.registration = r; cache.nodeIndex = i;
+                            if (pending) *pending = true;
+                            return false;
+                        }
+                        uintptr_t node = 0;
+                        if (!ReadPtr(map.nodes + size_t{i} * 8, &node)) return false;
+                        if (!node) continue;
+                        Name name{};
+                        char text[kNameCapacity]{};
+                        if (!ReadName(node, text, name.node)) return false;
+                        const size_t length = std::strlen(text);
+                        uint32_t actual = 0;
+                        if (!Lookup(map, text, hash(text, length), actual) || actual != name.node.key ||
+                            !SameNode(name.node, text)) return false;
+                        name.key = actual; name.order = order++; name.binding = binding;
+                        name.text.assign(text, length);
+                        cache.names.push_back(std::move(name));
+                    }
+                    if (!SameMap(map) || !SameRegistry(profile, registry, entry, owner)) return false;
+                    cache.nodeIndex = 0; cache.registration = r + 1;
+                }
+                std::sort(cache.names.begin(), cache.names.end(), [](const Name& a, const Name& b) {
+                    return a.key != b.key ? a.key < b.key : a.order < b.order;
+                });
+                Registry finalRegistry{};
+                uintptr_t finalTable = 0;
+                InfoTableView finalRows{};
+                if (!ReadRegistry(profile, finalRegistry) || finalRegistry.array != registry.array || finalRegistry.count != registry.count ||
+                    !ReadPtr(g_itemTableGlobal, &finalTable) || finalTable != table || !ReadInfoTable(finalTable, finalRows, true) ||
+                    finalRows.rows != rows.rows || finalRows.count != rows.count || cache.worldOwner != Player::GetControlledOwner())
+                { cache.valid = false; cache.building = false; return false; }
+                cache.valid = true;
+                cache.building = false;
+                g_authoredItemEpoch.fetch_add(1, std::memory_order_release);
+            }
+            if (!key) return true; // binding-only refresh for the owned catalog
+            const auto found = std::lower_bound(cache.names.begin(), cache.names.end(), key,
+                [](const Name& name, uint32_t value) { return name.key < value; });
+            if (found == cache.names.end() || found->key != key) return false;
+            const auto& binding = cache.bindings[found->binding];
+            uint32_t actual = 0;
+            const size_t length = found->text.size();
+            if (length >= n) return false;
+            if (!SameNode(found->node, found->text.c_str()) || !SameMap(binding.map) ||
+                !SameRegistry(profile, registry, binding.entry, binding.owner) ||
+                !Lookup(binding.map, found->text.c_str(), hash(found->text.c_str(), length), actual) || actual != key)
+            { cache.valid = false; return false; }
+            std::memcpy(out, found->text.c_str(), length + 1);
+            return true;
+        }
+
         // --- Item name (engine key) via the iteminfo table ------------------
         // typeId -> def -> string object -> char* key. All reads guarded.
         bool KeyForType(uint16_t typeId, char* out, size_t n)
         {
             uintptr_t def = 0;
             if (!DefForRow(g_itemTableGlobal, typeId, &def)) return false;
+            if (ModernInfo())
+            {
+                uint32_t key = 0;
+                return Read32(def, &key) && ModernItemKey(key, out, n);
+            }
             return StringField(def + kOff_ItemDef_Key, out, n);
         }
 
@@ -367,8 +520,44 @@ namespace trinity::game
         {
             uintptr_t grp = 0;
             if (!DefForRow(g_grpTableGlobal, row, &grp)) return false;
-            return Read16(grp + kOff_GrpDef_Order, order);
+            return Read16(grp + (ModernInfo() ? kOff_GrpDef_Order_TU207 : kOff_GrpDef_Order), order);
         }
+
+        Category RootForItem(uint16_t typeId)
+        {
+            struct RootCache
+            {
+                uintptr_t table = 0, rows = 0;
+                uint32_t count = 0;
+                std::vector<Category> items;
+            };
+            static RootCache cache;
+            uintptr_t table = 0;
+            InfoTableView view{};
+            if (!ReadPtr(g_grpTableGlobal, &table) || !ReadInfoTable(table, view, true)) return kNoCategory;
+            if (cache.table != table || cache.rows != view.rows || cache.count != view.count)
+            {
+                std::vector<Category> items(UINT16_MAX, kNoCategory);
+                for (uint32_t row = 0; row < view.count; ++row)
+                {
+                    const uintptr_t def = view.Row(row);
+                    uint16_t order = 0;
+                    if (!def || !Read16(def + kOff_GrpDef_Order_TU207, &order) || !order || order > kGrpOrder_MaxTopTab) continue;
+                    uintptr_t data = 0; uint32_t count = 0;
+                    if (!ReadPtr(def + 0x48, &data) || !Read32(def + 0x50, &count) || count > UINT16_MAX) continue;
+                    for (uint32_t i = 0; i < count; ++i)
+                    {
+                        uint16_t item = UINT16_MAX;
+                        if (Read16(data + size_t{i} * 2, &item) && item < items.size() && order < items[item].tabOrder)
+                            items[item] = {UINT16_MAX, kGrpOrder_Internal, static_cast<uint16_t>(row), order};
+                    }
+                }
+                cache.table = table; cache.rows = view.rows; cache.count = view.count;
+                cache.items = std::move(items);
+            }
+            return typeId < cache.items.size() ? cache.items[typeId] : kNoCategory;
+        }
+
 
         bool CategoryOfType(uint16_t typeId, Category* out)
         {
@@ -376,8 +565,9 @@ namespace trinity::game
             if (!DefForRow(g_itemTableGlobal, typeId, &def)) return false;
             uintptr_t rows = 0;
             uint32_t  count = 0;
-            if (!ReadPtr(def + kOff_ItemDef_Groups + kOff_Vec_Data, &rows)) return false;
-            if (!Read32(def + kOff_ItemDef_Groups + kOff_Vec_Count, &count)) return false;
+            const uintptr_t groups = ModernInfo() ? kOff_ItemDef_Groups_TU207 : kOff_ItemDef_Groups;
+            if (!ReadPtr(def + groups + kOff_Vec_Data, &rows)) return false;
+            if (!Read32(def + groups + kOff_Vec_Count, &count)) return false;
             if (rows < kMinPointer || count == 0 || count > 4096) return false;
 
             Category c = kNoCategory;
@@ -393,6 +583,11 @@ namespace trinity::game
                 else if (order < c.order) { c.row = row; c.order = order; }
             }
             if (c.row == 0xFFFF) return false;
+            if (ModernInfo() && c.tabRow == UINT16_MAX)
+            {
+                const Category root = RootForItem(typeId);
+                c.tabRow = root.tabRow; c.tabOrder = root.tabOrder;
+            }
             *out = c;
             return true;
         }
@@ -485,7 +680,7 @@ namespace trinity::game
 
             // 1. Clean game engine key (e.g. "ItemGroup_Equip_Weapon_One_Hand", "ItemGroup_SubCategory_Armor_Shield")
             char key[160]{};
-            if (StringField(grp + kOff_GrpDef_Key, key, sizeof(key)) && key[0] != 0)
+            if (!ModernInfo() && StringField(grp + kOff_GrpDef_Key, key, sizeof(key)) && key[0] != 0)
             {
                 const char* readable = key;
                 constexpr const char* kSub = "ItemGroup_SubCategory_";
@@ -1122,6 +1317,7 @@ namespace trinity::game
         {
             uintptr_t def = 0;
             if (!DefForRow(g_itemTableGlobal, typeId, &def)) return false;
+            if (ModernInfo()) return ProbeIconListAt(def, kOff_ItemDef_Icons_TU207, out, n);
 
             // 1) pinned offset, or the offset a previous probe discovered
             uintptr_t off = g_iconListOffset.load(std::memory_order_acquire);
@@ -1179,8 +1375,9 @@ namespace trinity::game
             uintptr_t grp = 0;
             if (!DefForRow(g_grpTableGlobal, groupRow, &grp)) return false;
             uint16_t row = 0;
-            if (Read16(grp + kOff_GrpDef_Icon, &row) && IconNameForRow(row, out, n))
+            if (Read16(grp + (ModernInfo() ? kOff_GrpDef_Icon_TU207 : kOff_GrpDef_Icon), &row) && IconNameForRow(row, out, n))
                 return true;
+            if (ModernInfo()) return false; // modern row+0 is a numeric key, not an authored string
 
             char key[160];
             if (!StringField(grp + kOff_GrpDef_Key, key, sizeof(key))) return false;
@@ -1194,9 +1391,8 @@ namespace trinity::game
         {
             uintptr_t def = 0;
             if (!DefForRow(g_itemTableGlobal, typeId, &def)) return 0;
-            uint16_t w = 0; // no Read8 helper; the tier is the low byte
-            if (!Read16(def + kOff_ItemDef_Tier, &w)) return 0;
-            return static_cast<uint8_t>(w & 0xFF);
+            uint8_t tier = 0;
+            return Read8(def + (ModernInfo() ? kOff_ItemDef_Tier_TU207 : kOff_ItemDef_Tier), &tier) ? tier : 0;
         }
 
         // --- Display categories ---------------------------------------------
@@ -1304,7 +1500,7 @@ namespace trinity::game
         int StorageRank(const char* key)
         {
             for (int i = 0; i < kStorageStyleCount; ++i)
-                if (strcmp(kStorageStyle[i].key, key) == 0) return i;
+                if (_stricmp(kStorageStyle[i].key, key) == 0) return i;
             return kStorageStyleCount;
         }
 
@@ -1312,7 +1508,7 @@ namespace trinity::game
         const char* StorageStyleName(const char* key)
         {
             for (const auto& s : kStorageStyle)
-                if (strcmp(s.key, key) == 0) return s.name;
+                if (_stricmp(s.key, key) == 0) return s.name;
             return nullptr;
         }
 
@@ -1334,6 +1530,33 @@ namespace trinity::game
         {
             uintptr_t def = 0;
             if (!DefForRow(g_invTableGlobal, type, &def)) return false;
+            if (!out || !n) return false;
+            if (ModernInfo())
+            {
+                // Inventory descriptor virtual publisher 141D3FA70 publishes
+                // this exact table to 1470A7090. Its name-map loader at
+                // 141D40188/19F compares node+10 as u16, not Item's u32.
+                uintptr_t table = 0, nodes = 0;
+                uint32_t count = 0;
+                uint16_t key = 0;
+                if (!Read16(def, &key) || !ReadPtr(g_invTableGlobal, &table) ||
+                    !Read32(table + 0x3C, &count) || count > 4096 ||
+                    !ReadPtr(table + 0x50, &nodes)) return false;
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uintptr_t node = 0, object = 0, text = 0;
+                    uint16_t actual = 0;
+                    if (!ReadPtr(nodes + size_t{i} * 8, &node) || !node ||
+                        !Read16(node + 0x10, &actual) || actual != key) continue;
+                    if (!ReadPtr(node + 8, &object) || !ReadPtr(object, &text) ||
+                        !ReadCString(text, out, n)) return false;
+                    uintptr_t current = 0;
+                    uint32_t currentCount = 0;
+                    return ReadPtr(table + 0x50, &current) && current == nodes &&
+                        Read32(table + 0x3C, &currentCount) && currentCount == count;
+                }
+                return false;
+            }
             return StringField(def + kOff_InvDef_Key, out, n);
         }
 
@@ -1344,8 +1567,8 @@ namespace trinity::game
         {
             uintptr_t def = 0;
             if (!DefForRow(g_invTableGlobal, type, &def)) return false;
-            return Read16(def + kOff_InvDef_DefSlots, def_) &&
-                   Read16(def + kOff_InvDef_MaxSlots, max_);
+            return Read16(def + InventoryDefaultOffset(), def_) &&
+                   Read16(def + InventoryMaxOffset(), max_);
         }
 
         // --- Grouped snapshot (render thread only) --------------------------
@@ -1364,6 +1587,37 @@ namespace trinity::game
                          uint16_t defSlots; uint16_t maxSlots; bool haveSlots;
                          uint16_t usedSlots; uint16_t bucketCap;
                          bool gameNamed; std::vector<Group> groups; };
+
+        void DescribeGroup(Group& group, const Item& item, const char* label)
+        {
+            group.cat = item.cat;
+            snprintf(group.label, sizeof(group.label), "%s", label);
+            if (!ModernInfo())
+            {
+                GetCategoryInfoByName(label, &group.cat.order, group.icon, sizeof(group.icon));
+                return;
+            }
+            if (item.cat.tabRow != UINT16_MAX)
+                GroupName(item.cat.tabRow, group.tab, sizeof(group.tab));
+            uintptr_t definition = 0;
+            uint16_t icon = UINT16_MAX;
+            if (DefForRow(g_grpTableGlobal, item.cat.row, &definition) &&
+                Read16(definition + kOff_GrpDef_Icon_TU207, &icon))
+                IconNameForRow(icon, group.icon, sizeof(group.icon));
+        }
+
+        bool SameGroup(const Group& group, const Item& item, const char* label)
+        {
+            return ModernInfo() ? group.cat.row == item.cat.row && group.cat.tabRow == item.cat.tabRow : _stricmp(group.label, label) == 0;
+        }
+
+        bool GroupBefore(const Group& a, const Group& b)
+        {
+            if (a.cat.tabOrder != b.cat.tabOrder) return a.cat.tabOrder < b.cat.tabOrder;
+            if (a.cat.order != b.cat.order) return a.cat.order < b.cat.order;
+            if (a.cat.row == b.cat.row) return _stricmp(a.label, b.label) < 0;
+            return a.cat.row < b.cat.row;
+        }
         std::vector<Storage> g_storages;
         ULONGLONG g_lastRefresh = 0;
 
@@ -1371,6 +1625,9 @@ namespace trinity::game
 
         const char* GetItemCategoryLabel(const Item& it)
         {
+            if (ModernInfo() && it.cat.row != kNoCategory.row &&
+                GroupName(it.cat.row, t_catNameBuf, sizeof(t_catNameBuf))) return t_catNameBuf;
+            if (ModernInfo()) return "Uncategorised";
             // 1. First deduce the category using our comprehensive, authenticated 51-category classifier
             const char* deduced = DeduceCategoryFromItem(it.key, it.name);
             if (deduced && strcmp(deduced, "Uncategorised") != 0)
@@ -1520,72 +1777,51 @@ namespace trinity::game
             __try { *out = *reinterpret_cast<volatile uint8_t*>(addr); return true; }
             __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
         }
-        bool RawWrite8(uintptr_t addr, uint8_t val)
-        {
-            if (!addr) return false;
-            __try { *reinterpret_cast<volatile uint8_t*>(addr) = val; return true; }
-            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-        }
 
-        // Address of the CALLING thread's realm flag, or 0 if anything about
-        // the chain looks wrong. Per-thread by definition - never cache it: the
-        // game-thread pump can fire on a thread that is already in the server
-        // realm, and each thread has its own flag at its own address.
-        // outVal (optional) reports what was actually read at the flag address
-        // even when this fails: 0xFF = never read (the chain broke earlier),
-        // anything else is the raw byte. Purely diagnostic - the silent add
-        // failures needed a way to tell "no TLS chain" from "byte not a bool".
-        bool WriteRealmFlagsImpl(uintptr_t heapFlag, uint8_t value)
+        uintptr_t RealmGlobalsFlagAddr(uintptr_t heapFlag)
         {
-            if (core::GetGameVersion().revision >= 3400 &&
-                !RawWrite8(heapFlag - kTls_RealmHeap_TU204 + kTls_RealmGlobals_TU204, value))
-                return false;
-            return RawWrite8(heapFlag, value);
+            const uint16_t revision = core::GetGameVersion().revision;
+            if (revision < 3400 || !heapFlag) return 0;
+            const uintptr_t heapOffset = revision >= 4014 ? kTls_RealmHeap_TU207 : kTls_RealmHeap_TU204;
+            const uintptr_t globalsOffset = revision >= 4014 ? kTls_RealmGlobals_TU207 : kTls_RealmGlobals_TU204;
+            return heapFlag >= heapOffset ? heapFlag - heapOffset + globalsOffset : 0;
         }
-
-        uintptr_t RealmFlagAddr(uint8_t* outVal = nullptr)
+        uintptr_t RealmHeapFlagAddr(uint8_t* outVal = nullptr)
         {
             if (outVal) *outVal = 0xFF;
             if (!oNtQueryInfoThread) return 0;
-            // THREAD_BASIC_INFORMATION (48 bytes): TebBaseAddress at +0x08.
             uint8_t tbi[48] = {};
-            if (oNtQueryInfoThread(GetCurrentThread(), 0 /*ThreadBasicInformation*/,
-                                   tbi, sizeof(tbi), nullptr) < 0)
-                return 0;
-            uintptr_t teb = 0;
+            if (oNtQueryInfoThread(GetCurrentThread(), 0, tbi, sizeof(tbi), nullptr) < 0) return 0;
+            uintptr_t teb = 0, tlsArray = 0, tls = 0;
             memcpy(&teb, tbi + 8, sizeof(teb));
-            if (!teb) return 0;
-            uintptr_t tlsArray = 0, tls = 0;
-            if (!RawReadPtr(teb + kOff_Teb_TlsPointer, &tlsArray) || !tlsArray) return 0;
-            if (!RawReadPtr(tlsArray, &tls) || !tls) return 0;
-            if (core::GetGameVersion().revision >= 3400)
+            if (!teb || !RawReadPtr(teb + kOff_Teb_TlsPointer, &tlsArray) || !tlsArray ||
+                !RawReadPtr(tlsArray, &tls) || !tls) return 0;
+
+            const uint16_t revision = core::GetGameVersion().revision;
+            if (revision >= 3400)
             {
-                const uintptr_t addr = tls + kTls_RealmHeap_TU204;
-                uint8_t v = 0;
-                if (!RawRead8(addr, &v) || v > 1) return 0;
-                if (outVal) *outVal = v;
-                return addr;
+                const uintptr_t offset = revision >= 4014 ? kTls_RealmHeap_TU207 : kTls_RealmHeap_TU204;
+                const uintptr_t address = tls + offset;
+                uint8_t value = 0;
+                if (!RawRead8(address, &value) || value > 1) return 0;
+                if (outVal) *outVal = value;
+                return address;
             }
 
-            // Try TU 2.01+ offset (509 = 0x1FD) first, then TU 2.00 / legacy (498 = 0x1F2)
-            constexpr uintptr_t kRealmOffsets[] = { kTls_RealmFlag_TU201, kTls_RealmFlag };
-            for (uintptr_t off : kRealmOffsets)
+            constexpr uintptr_t offsets[] = { kTls_RealmFlag_TU201, kTls_RealmFlag };
+            for (uintptr_t offset : offsets)
             {
-                const uintptr_t addr = tls + off;
-                uint8_t v = 0;
-                if (RawRead8(addr, &v) && v <= 1)
+                const uintptr_t address = tls + offset;
+                uint8_t value = 0;
+                if (RawRead8(address, &value) && value <= 1)
                 {
-                    if (outVal) *outVal = v;
-                    return addr;
+                    if (outVal) *outVal = value;
+                    return address;
                 }
             }
-
-            // Diagnostic fallback if neither matched:
-            const uintptr_t addr = tls + kTls_RealmFlag_TU201;
-            uint8_t v = 0;
-            if (RawRead8(addr, &v) && outVal) *outVal = v;
             return 0;
         }
+
 
         // Is this container a LIVE player character - i.e. the real store, and
         // not a copy of it?
@@ -1615,6 +1851,95 @@ namespace trinity::game
             uintptr_t pawn = 0;
             if (!ReadPtr(possessor + kOff_Possessor_Pawn, &pawn)) return false;
             return pawn == c;
+        }
+
+        struct NativeInventoryOwner
+        {
+            uintptr_t owner = 0, sub = 0, comp = 0, holder = 0;
+            int identity = -1;
+        };
+
+        bool ReadNativeInventoryOwner(uintptr_t owner, NativeEquipKind realm, NativeInventoryOwner& out)
+        {
+            NativeInventoryOwner value{};
+            uintptr_t back = 0;
+            if (!IsLiveCharacter(owner) || !ReadPtr(owner + kOff_Container_Sub, &value.sub) ||
+                !ReadPtr(value.sub + 0x38, &value.comp) || GetNativeEquipKind(value.comp) != realm ||
+                !ReadPtr(value.comp + 8, &back) || back != owner ||
+                !ReadPtr(value.sub + kOff_Sub_Holder, &value.holder) || !HolderLooksValid(value.holder) ||
+                !ReadPtr(value.holder + kOff_InvHolder_Container, &back) || back != owner) return false;
+            value.owner = owner;
+            value.identity = ReadNativeCharacterIdentity(owner, g_characterTableGlobal, 0, true);
+            if (value.identity < 0) return false;
+            out = value;
+            return true;
+        }
+
+        struct NativeAddPair
+        {
+            NativeInventoryOwner server{}, client{};
+            ActorRegistryView registry{};
+            RegistryActor binding{};
+            uintptr_t root = 0, manager = 0, data = 0;
+            uint32_t count = 0, index = 0;
+        };
+
+        bool NativeAddPairCurrent(const NativeAddPair& pair)
+        {
+            uintptr_t now = 0; uint32_t count = 0;
+            if (Player::GetControlledOwner() != pair.server.owner ||
+                !ReadPtr(Player::GetCharMgrGlobal(), &now) || now != pair.root ||
+                !ReadPtr(pair.root, &now) || now != pair.manager ||
+                !ReadPtr(pair.manager + kOff_CharMgr_ListData, &now) || now != pair.data ||
+                !Read32(pair.manager + kOff_CharMgr_ListCount, &count) || count != pair.count || pair.index >= count ||
+                !ReadPtr(pair.data + uintptr_t{pair.index} * 8, &now) || now != pair.server.owner ||
+                !pair.registry.Same(ReadActorRegistry(Dye::ClientRegistryGlobal())) ||
+                !RegistryActorCurrent(pair.registry, pair.binding)) return false;
+            NativeInventoryOwner server{}, client{};
+            return ReadNativeInventoryOwner(pair.server.owner, NativeEquipKind::Server, server) &&
+                ReadNativeInventoryOwner(pair.client.owner, NativeEquipKind::Client, client) &&
+                server.sub == pair.server.sub && server.comp == pair.server.comp && server.holder == pair.server.holder &&
+                client.sub == pair.client.sub && client.comp == pair.client.comp && client.holder == pair.client.holder &&
+                server.identity == pair.server.identity && client.identity == server.identity;
+        }
+
+        // The manager owns server bodies; the dye-ack registry owns client
+        // bodies. D0/D8 are siblings inside a realm, never a realm bridge.
+        bool ResolveNativeAddPair(NativeAddPair& out)
+        {
+            NativeAddPair pair{};
+            if (!ReadNativeInventoryOwner(Player::GetControlledOwner(), NativeEquipKind::Server, pair.server) ||
+                !ReadPtr(Player::GetCharMgrGlobal(), &pair.root) || !ReadPtr(pair.root, &pair.manager) ||
+                !ReadPtr(pair.manager + kOff_CharMgr_ListData, &pair.data) ||
+                !Read32(pair.manager + kOff_CharMgr_ListCount, &pair.count) || !pair.count || pair.count > kCharList_MaxCount)
+                return false;
+            for (; pair.index < pair.count; ++pair.index)
+            {
+                uintptr_t owner = 0;
+                if (!ReadPtr(pair.data + uintptr_t{pair.index} * 8, &owner)) return false;
+                if (owner == pair.server.owner) break;
+            }
+            if (pair.index == pair.count) return false;
+            pair.registry = ReadActorRegistry(Dye::ClientRegistryGlobal());
+            if (!pair.registry.bucketCount) return false;
+            for (uint32_t bucket = 0; bucket < pair.registry.bucketCount; ++bucket)
+            {
+                uint32_t count = 0;
+                if (!Read32(pair.registry.buckets + uintptr_t{bucket} * 0x100, &count) || count > 31) return false;
+                for (uint32_t row = 0; row < count; ++row)
+                {
+                    const auto binding = ReadRegistryActor(pair.registry, bucket, row);
+                    NativeInventoryOwner client{};
+                    if (!ReadNativeInventoryOwner(binding.owner, NativeEquipKind::Client, client) ||
+                        client.identity != pair.server.identity) continue;
+                    if (pair.client.owner) return false; // ambiguous twins/clones fail closed
+                    pair.client = client;
+                    pair.binding = binding;
+                }
+            }
+            if (!pair.client.owner || pair.client.holder == pair.server.holder || !NativeAddPairCurrent(pair)) return false;
+            out = pair;
+            return true;
         }
 
         // A coherent copy of the capture list. Taken under the lock so a reader
@@ -2637,26 +2962,23 @@ namespace trinity::game
         using SlotArrayRealloc_t = void*(__fastcall*)(void* vector, uint32_t newCapacity);
         SlotArrayRealloc_t oSlotArrayRealloc = nullptr;
 
-        SlotArrayRealloc_t ResolveSlotArrayRealloc()
+        bool ResolveSlotArrayRealloc(bool modern)
         {
-            if (oSlotArrayRealloc) return oSlotArrayRealloc;
-            // The unique anchor sits at +0x47 of the function (imul ecx,
-            // count, 0xC8 after mov r12d,0x1FE) - walk back to the entry.
-            const uintptr_t hit = mem::FindPattern(kSig_InvSlotArrayRealloc);
-            if (!hit || mem::CountMatches(kSig_InvSlotArrayRealloc) != 1) return nullptr;
+            if (oSlotArrayRealloc) return true;
+            const char* sig = modern ? kSig_InvSlotArrayRealloc_TU207 : kSig_InvSlotArrayRealloc;
+            const uintptr_t hit = mem::FindPattern(sig);
+            if (!hit || mem::CountMatches(sig) != 1) return false;
+            if (hit < kOff_InvSlotArrayRealloc_AnchorIn) return false;
             const uintptr_t fn = hit - kOff_InvSlotArrayRealloc_AnchorIn;
             uint8_t prologue[8] = {};
-            // Entry must look like the 4-register rsp-relative spill prologue
-            // (mov [rsp+8],rbx ; mov [rsp+10h],rbp ...). Refuse anything else.
             if (!mem::ReadBytes(fn, prologue, sizeof(prologue)) ||
                 prologue[0] != 0x48 || prologue[1] != 0x89 || prologue[2] != 0x5C ||
                 prologue[3] != 0x24 || prologue[4] != 0x08 || prologue[5] != 0x48 ||
                 prologue[6] != 0x89 || prologue[7] != 0x6C)
-                return nullptr;
+                return false;
             oSlotArrayRealloc = reinterpret_cast<SlotArrayRealloc_t>(fn);
-            LOG_OK("inventory: slot-array realloc resolved @ 0x%p (anchor +0x%x)",
-                   reinterpret_cast<void*>(fn), static_cast<unsigned>(kOff_InvSlotArrayRealloc_AnchorIn));
-            return oSlotArrayRealloc;
+            LOG_OK("inventory: slot-array realloc resolved @ 0x%p", reinterpret_cast<void*>(fn));
+            return true;
         }
 
         // Grow one bucket's slot vector so size >= want. Returns true when the
@@ -2669,11 +2991,11 @@ namespace trinity::game
             uint32_t  capacity = 0;
             if (!ReadPtr(bucket + kOff_InvBucket_Slots, &data) || data < kMinPointer) return false;
             if (!Read16(bucket + kOff_InvBucket_Count, &size)) return false;
-            if (!Read32(bucket + 0x0C, &capacity)) return false;
+            if (!Read32(bucket + kOff_InvBucket_Capacity, &capacity)) return false;
             if (size >= want) return true;
 
-            const SlotArrayRealloc_t reallocFn = ResolveSlotArrayRealloc();
-            if (!reallocFn)
+            const bool modern = core::GetGameVersion().revision >= 4014;
+            if (!ResolveSlotArrayRealloc(modern))
             {
                 static ULONGLONG s_lastReallocWarn = 0;
                 const ULONGLONG now = GetTickCount64();
@@ -2686,23 +3008,21 @@ namespace trinity::game
                 return false;
             }
 
-            // Re-read after the call: the engine moves the block.
-            __try
+            // The verified TrItemValue reallocator takes a requested capacity
+            // and chooses max(requested, 2*oldCapacity+1), preserving size.
+            if (capacity < want)
             {
-                reallocFn(reinterpret_cast<void*>(bucket), want);
+                __try { oSlotArrayRealloc(reinterpret_cast<void*>(bucket), want); }
+                __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+                if (!Read32(bucket + kOff_InvBucket_Capacity, &capacity) || capacity < want)
+                    return false;
             }
-            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
             if (!ReadPtr(bucket + kOff_InvBucket_Slots, &data) || data < kMinPointer) return false;
-            if (!Read32(bucket + 0x0C, &capacity) || capacity < want) return false;
 
             const uintptr_t stride = SlotStride();
             for (uint32_t i = size; i < want; ++i)
             {
                 const uintptr_t row = data + static_cast<uintptr_t>(i) * stride;
-                // Empty row, the engine's own bytes (live dump of native
-                // empty rows 198-199: nine 0xFF then zeros): +0x00 = FF x8
-                // and typeId at +0x08 = 0xFFFF (NOT 0x00FF - the typeId is a
-                // full u16 and the push path compares it against 0xFFFF).
                 for (uintptr_t o = 0; o < stride; o += 8)
                 {
                     const uint64_t v = (o == 0) ? 0xFFFFFFFFFFFFFFFFull
@@ -2710,8 +3030,7 @@ namespace trinity::game
                     if (!Write64(row + o, v)) return false;
                 }
             }
-            Write16(bucket + kOff_InvBucket_Count, static_cast<uint16_t>(want));
-            return true;
+            return Write16(bucket + kOff_InvBucket_Count, static_cast<uint16_t>(want));
         }
 
         // Shared post-call bookkeeping for both setter detours: after ANY
@@ -2863,17 +3182,8 @@ namespace trinity::game
             if (tableGlobal < kMinPointer) return false;
             uintptr_t table = 0;
             if (!ReadPtr(tableGlobal, &table) || table < kMinPointer) return false;
-            uint32_t count = 0;
-            if (!Read32(table + kOff_ItemTable_Count, &count) || count == 0 || count > 500000) return false;
-
-            uintptr_t defs = 0;
-            // Check modern +0x58 (TU 1.17 - 1.18+) or legacy +0x50 (TU 1.10 - 1.16)
-            if (!ReadPtr(table + 0x58, &defs) || defs < kMinPointer)
-            {
-                if (!ReadPtr(table + 0x50, &defs) || defs < kMinPointer)
-                    return false;
-            }
-            return true;
+            InfoTableView view{};
+            return ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) && view.count > 0 && view.count <= 500000;
         }
 
         // The 16-bit-key table-resolver clone prologue (TU 1.10 - 1.15 legacy), ending at the
@@ -2941,6 +3251,33 @@ namespace trinity::game
 
         uintptr_t FindTableGlobal(const char* name, bool indirect = false)
         {
+            if (ModernInfo())
+            {
+                const char* pattern = nullptr;
+                uintptr_t movOffset = 0;
+                if (_stricmp(name, kStr_ItemInfoTable) == 0)
+                { pattern = kSig_ItemInfoGlobal_TU207; movOffset = kOff_ItemInfoGlobal_TU207_RipIn; }
+                else if (_stricmp(name, kStr_InventoryInfoTable) == 0) pattern = kSig_InventoryInfoGlobal_TU207;
+                else if (_stricmp(name, kStr_ItemGroupInfoTable) == 0)
+                { pattern = kSig_ItemGroupInfoGlobal_TU207; movOffset = kOff_ItemGroupInfoGlobal_TU207_RipIn; }
+                else if (_stricmp(name, kStr_StringInfoTable) == 0)
+                { pattern = kSig_StringInfoGlobal_TU207; movOffset = kOff_StringInfoGlobal_TU207_RipIn; }
+                else if (_stricmp(name, "characterinfo") == 0)
+                { pattern = kSig_InvGetHolder_TU207; movOffset = 0x0D; }
+                if (pattern)
+                {
+                    if (mem::CountMatches(pattern, 2) != 1) return 0;
+                    const uintptr_t site = mem::FindPattern(pattern);
+                    if (!site) return 0;
+                    const uintptr_t instruction = site + movOffset;
+                    if (!info_keys_detail::ModuleAddress(instruction, 7)) return 0;
+                    uint8_t opcode[3]{};
+                    if (!mem::ReadBytes(instruction, opcode, sizeof(opcode)) ||
+                        opcode[0] != 0x48 || opcode[1] != 0x8B || opcode[2] != 0x0D) return 0;
+                    const uintptr_t root = mem::ResolveRipAt(instruction, 7);
+                    return info_keys_detail::ModuleAddress(root, sizeof(uintptr_t)) ? root : 0;
+                }
+            }
             TableHunt hunt{ name, indirect, 0 };
             mem::FindPatternIf(indirect ? kSig_MovR8Rip : kSig_LeaR8Rip, &IsTableRef, &hunt);
             if (hunt.fn)
@@ -3026,11 +3363,201 @@ namespace trinity::game
             }
         }
 
-        using EvaluateCrimeWantedState_t = uint8_t(__fastcall*)(void* wantedMgr, void* actorCtx);
+        // BEGIN PE4014 No Bounty
+        // Contracts and native control flow: work/no-bounty-native-evidence.md.
+        using ClearBounty4014_t = void*(__fastcall*)(void*, void*, uint16_t, uint8_t);
+        using CanRegisterBounty4014_t = uint8_t(__fastcall*)(void*, void*, void*, uint64_t, uint8_t, uint64_t);
+        ClearBounty4014_t g_clearBounty4014 = nullptr;
+        CanRegisterBounty4014_t oCanRegisterBounty4014 = nullptr;
+        uintptr_t g_bountyServerVtable4014 = 0, g_bountyFactionGlobal4014 = 0;
+        uintptr_t g_bountyRegisterReturn4014 = 0;
+
+        bool CurrentBountyOwner4014(uintptr_t component)
+        {
+            const uintptr_t owner = Player::GetControlledOwner();
+            uintptr_t sub = 0, comp = 0, back = 0, type = 0;
+            uintptr_t root = 0, manager = 0, data = 0;
+            uint32_t count = 0;
+            if (!component || !g_bountyServerVtable4014 || !IsLiveCharacter(owner) ||
+                !ReadPtr(owner + kOff_Owner_Actor, &sub) ||
+                !ReadPtr(sub + 0x120, &comp) || comp != component ||
+                !ReadPtr(comp, &type) || type != g_bountyServerVtable4014 ||
+                !ReadPtr(comp + 8, &back) || back != owner ||
+                !ReadPtr(Player::GetCharMgrGlobal(), &root) || !ReadPtr(root, &manager) ||
+                !ReadPtr(manager + kOff_CharMgr_ListData, &data) ||
+                !Read32(manager + kOff_CharMgr_ListCount, &count) || !count || count > kCharList_MaxCount)
+                return false;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uintptr_t entry = 0;
+                if (!ReadPtr(data + uintptr_t{i} * 8, &entry)) return false;
+                if (entry == owner) return owner == Player::GetControlledOwner();
+            }
+            return false;
+        }
+
+        uint8_t __fastcall hkCanRegisterBounty4014(void* component, void* actorA, void* actorB,
+                                                  uint64_t context, uint8_t kind, uint64_t cutoff)
+        {
+            // Only the proven crime producer's boolean prerequisite. FALSE
+            // takes its native exit before record, score or packet creation.
+            // Client replication, losses, clear and other actors remain native.
+            if (State::Get().noBounty &&
+                reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_bountyRegisterReturn4014 &&
+                CurrentBountyOwner4014(reinterpret_cast<uintptr_t>(component))) return 0;
+            return oCanRegisterBounty4014(component, actorA, actorB, context, kind, cutoff);
+        }
+
+        struct BountyBinding4014
+        {
+            uintptr_t owner = 0, component = 0, ledger = 0, transient = 0, table = 0, definition = 0;
+            uintptr_t root = 0, manager = 0, data = 0;
+            uint16_t faction = 0xFFFF;
+            uint32_t key = 0;
+            bool Same(const BountyBinding4014& b) const
+            {
+                return owner == b.owner && component == b.component && ledger == b.ledger &&
+                    transient == b.transient && table == b.table && definition == b.definition &&
+                    root == b.root && manager == b.manager && data == b.data &&
+                    faction == b.faction && key == b.key;
+            }
+        };
+        BountyBinding4014 g_bountyAttempt4014{};
+
+        bool ReadBountyBinding4014(BountyBinding4014& out, bool& active)
+        {
+            out = {}; active = false;
+            if (!g_clearBounty4014 || !oCanRegisterBounty4014 || !g_bountyFactionGlobal4014) return false;
+            BountyBinding4014 b{};
+            uintptr_t sub = 0;
+            uint32_t count = 0, capacity = 0, transientCount = 0, transientCapacity = 0;
+            uint8_t phase = 0, deferred = 7;
+            uint64_t amount = 0;
+            b.owner = Player::GetControlledOwner();
+            if (!ReadPtr(b.owner + kOff_Owner_Actor, &sub) || !ReadPtr(sub + 0x120, &b.component) ||
+                !CurrentBountyOwner4014(b.component) ||
+                !Read16(b.component + 0x28, &b.faction) || b.faction == 0xFFFF ||
+                !ReadPtr(g_bountyFactionGlobal4014, &b.table) || b.table < kMinPointer ||
+                !ReadPtr(b.component + 0x30, &b.ledger) ||
+                !Read32(b.component + 0x38, &count) || !Read32(b.component + 0x3C, &capacity) ||
+                !ReadPtr(Player::GetCharMgrGlobal(), &b.root) || !ReadPtr(b.root, &b.manager) ||
+                !ReadPtr(b.manager + kOff_CharMgr_ListData, &b.data) ||
+                count > capacity || capacity > 4096 || (count && b.ledger < kMinPointer) ||
+                !ReadPtr(b.component + 0x40, &b.transient) ||
+                !Read32(b.component + 0x48, &transientCount) || !Read32(b.component + 0x4C, &transientCapacity) ||
+                transientCount > transientCapacity || transientCapacity > 4096 ||
+                (transientCount && b.transient < kMinPointer) ||
+                !Read8(b.component + 0x18, &phase) || !Read8(b.component + 0x60, &deferred) ||
+                !Read64(b.component + 0x68, &amount)) return false;
+            InfoTableView factions{};
+            if (!ReadInfoTable(b.table, factions, true)) return false;
+            b.definition = factions.Row(b.faction);
+            if (!Read32(b.definition, &b.key)) return false;
+            active = transientCount != 0 || phase != 0 || deferred != 7 || amount != 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uint32_t key = 0;
+                if (!Read32(b.ledger + uintptr_t{i} * 0x40 + 0x28, &key)) return false;
+                if (key == b.key) active = true;
+            }
+            if (!CurrentBountyOwner4014(b.component)) return false;
+            out = b;
+            return true;
+        }
+
+        bool TickBounty4014(bool enabled)
+        {
+            if (!enabled) { g_bountyAttempt4014 = {}; return true; }
+            if (!Player::Ready()) { g_bountyAttempt4014 = {}; return false; }
+            // Native forgiveness runs on the movement-thread pump. The idle
+            // binding pass uses only guarded native-layout data reads.
+            BountyBinding4014 binding{}; bool active = false;
+            if (!ReadBountyBinding4014(binding, active)) { g_bountyAttempt4014 = {}; return false; }
+            if (!active) return true;
+            if (binding.Same(g_bountyAttempt4014) || Inventory::IsTransactionActive()) return false;
+            RealmState previous{};
+            if (!Inventory::SwitchRealm(1, previous)) return false;
+            bool success = false;
+            __try
+            {
+                __try
+                {
+                    BountyBinding4014 current{}; bool currentActive = false;
+                    if (ReadBountyBinding4014(current, currentActive) && currentActive && current.Same(binding))
+                    {
+                        // One native attempt per validated binding/enable. An
+                        // error or SEH fault is not retried blindly every frame.
+                        g_bountyAttempt4014 = binding;
+                        alignas(8) uint32_t status[4] = { 0xFFFFFFFF, 0, 0, 0 };
+                        void* result = g_clearBounty4014(reinterpret_cast<void*>(binding.component),
+                                                       status, binding.faction, 0);
+                        BountyBinding4014 after{}; bool stillActive = true;
+                        success = result == status && status[0] == 0 &&
+                            ReadBountyBinding4014(after, stillActive) && !stillActive &&
+                            after.owner == binding.owner && after.component == binding.component &&
+                            after.faction == binding.faction && after.key == binding.key;
+                        if (success) LOG_OK("world: current-faction bounty cleared by native forgiveness and notification.");
+                        else LOG_WARN("world: native bounty clear failed verification; no automatic native retry for this binding.");
+                    }
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                    LOG_WARN("world: native bounty operation faulted; no automatic native retry for this binding.");
+                }
+            }
+            __finally { if (!Inventory::RestoreRealm(previous)) success = false; }
+            return success;
+        }
+        // END PE4014 No Bounty
+
+        void* g_bountyRegisterTarget4014 = nullptr;
+        bool InstallBounty4014()
+        {
+            const uintptr_t clear = mem::FindPattern(kSig_BountyClear4014);
+            const uintptr_t clearCaller = mem::FindPattern(kSig_BountyClearCaller4014);
+            const uintptr_t type = mem::FindPattern(kSig_BountyServerType4014);
+            const uintptr_t faction = mem::FindPattern(kSig_BountyFaction4014);
+            const uintptr_t predicate = mem::FindPattern(kSig_BountyRegister4014);
+            const uintptr_t caller = mem::FindPattern(kSig_BountyRegisterCaller4014);
+            if (!clear || !clearCaller || !type || !faction || !predicate || !caller ||
+                mem::CountMatches(kSig_BountyClear4014) != 1 ||
+                mem::CountMatches(kSig_BountyClearCaller4014) != 1 ||
+                mem::CountMatches(kSig_BountyServerType4014) != 1 ||
+                mem::CountMatches(kSig_BountyFaction4014) != 1 ||
+                mem::CountMatches(kSig_BountyRegister4014) != 1 ||
+                mem::CountMatches(kSig_BountyRegisterCaller4014) != 1 ||
+                mem::ResolveCall(clearCaller + 0x22) != clear ||
+                mem::ResolveCall(caller + 0x27) != predicate)
+            {
+                LOG_WARN("world: native No Bounty profile unavailable; no partial clear or global evaluator override enabled.");
+                return false;
+            }
+            g_clearBounty4014 = reinterpret_cast<ClearBounty4014_t>(clear);
+            g_bountyServerVtable4014 = mem::ResolveRipAt(type, 7);
+            g_bountyFactionGlobal4014 = mem::ResolveRipAt(faction + 0x10, 7);
+            g_bountyRegisterReturn4014 = caller + 0x2C;
+            g_bountyRegisterTarget4014 = reinterpret_cast<void*>(predicate);
+            // Publish every native dependency and the original before enable.
+            const MH_STATUS created = MH_CreateHook(g_bountyRegisterTarget4014,
+                reinterpret_cast<void*>(&hkCanRegisterBounty4014), reinterpret_cast<void**>(&oCanRegisterBounty4014));
+            if (created == MH_OK && MH_EnableHook(g_bountyRegisterTarget4014) == MH_OK)
+            {
+                LOG_OK("world: native current-faction forgiveness and local crime prerequisite installed.");
+                return true;
+            }
+            if (created == MH_OK) MH_RemoveHook(g_bountyRegisterTarget4014);
+            g_bountyRegisterTarget4014 = nullptr;
+            oCanRegisterBounty4014 = nullptr; g_clearBounty4014 = nullptr;
+            g_bountyServerVtable4014 = g_bountyFactionGlobal4014 = g_bountyRegisterReturn4014 = 0;
+            LOG_WARN("world: native No Bounty hook failed; forgiveness disabled with it.");
+            return false;
+        }
+
+        using EvaluateCrimeWantedState_t = uint8_t(__fastcall*)(void* wantedMgr, uint64_t cutoff);
         EvaluateCrimeWantedState_t oEvaluateCrimeWantedState = nullptr;
         void* g_evalWantedTarget = nullptr;
 
-        uint8_t __fastcall hkEvaluateCrimeWantedState(void* wantedMgr, void* actorCtx)
+        uint8_t __fastcall hkEvaluateCrimeWantedState(void* wantedMgr, uint64_t cutoff)
         {
             const State& st = State::Get();
             if (st.noBounty)
@@ -3038,7 +3565,7 @@ namespace trinity::game
                 // 7 = eWantedState_None (completely blocks Witness, Suspect, Assault, and Pursuit)
                 return 7;
             }
-            return oEvaluateCrimeWantedState ? oEvaluateCrimeWantedState(wantedMgr, actorCtx) : 0;
+            return oEvaluateCrimeWantedState ? oEvaluateCrimeWantedState(wantedMgr, cutoff) : 0;
         }
 
         // REMOVED (v1.4.5): RegisterCrimeEvent hook was misidentified.
@@ -3059,23 +3586,29 @@ namespace trinity::game
 
     bool Inventory::Install()
     {
-        mem::InstallHook("world: evaluate-wanted-state", kSig_EvaluateCrimeWantedState,
-                         "Witnessed/Assault crime bypass disabled",
-                         &hkEvaluateCrimeWantedState, &oEvaluateCrimeWantedState, &g_evalWantedTarget, 0);
+        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return false;
+        if (core::GetGameVersion().revision == 4014) InstallBounty4014();
+        else mem::InstallHook("world: evaluate-wanted-state", kSig_EvaluateCrimeWantedState,
+                              "Legacy crime aggregate override disabled",
+                              &hkEvaluateCrimeWantedState, &oEvaluateCrimeWantedState, &g_evalWantedTarget, 0);
 
         // REMOVED (v1.4.5): register-crime-event hook misidentified the target
         // function signature (uint32_t vs const char*), causing pointer truncation
-        // and crash at 0x1E4F217 during world loading. No Bounty feature still
-        // works via hkEvaluateCrimeWantedState above.
+        // and crash at 0x1E4F217 during world loading. It remains disabled.
 
-        // TU 2.04 has no standalone item-count accessor to hook. It only ever was a
-        // capture convenience: the holder also comes from the controlled character.
-        if (!mem::InstallHook("inventory: item-count accessor", kSig_InvGetItemQty, nullptr,
-                              &hkGetItemQty, &oGetItemQty, &g_qtyTarget, 4))
+        // On 4014 the legacy quantity bytes identify an NPC relationship
+        // getter (owner+0x68 -> +0x140), not an inventory accessor. Holder
+        // capture already comes from the validated controlled-owner walk.
+        if (core::GetGameVersion().revision >= 4014)
+        {
+            LOG("inventory: legacy item-count hook skipped (4014 target is NPC relationship lookup).");
+        }
+        else if (!mem::InstallHook("inventory: item-count accessor", kSig_InvGetItemQty, nullptr,
+                                   &hkGetItemQty, &oGetItemQty, &g_qtyTarget, 4))
         {
             if (!mem::InstallHook("inventory: item-count accessor legacy", kSig_InvGetItemQty_Legacy,
                                   core::GetGameVersion().revision >= 3400
-                                      ? nullptr // expected miss on 2.04; the durable walk owns holder capture
+                                      ? nullptr
                                       : "holder capture uses the controlled character",
                                   &hkGetItemQty, &oGetItemQty, &g_qtyTarget, 4) &&
                 core::GetGameVersion().revision < 3400)
@@ -3096,13 +3629,23 @@ namespace trinity::game
             LOG("inventory: legacy money hooks skipped (TU 2.00+, offsets no longer valid).");
         }
 
-        const uintptr_t holderAddr = mem::FindPattern(kSig_InvGetHolder);
-        if (!holderAddr)
+        const char* holderSig = core::GetGameVersion().revision >= 4014
+            ? kSig_InvGetHolder_TU207 : kSig_InvGetHolder;
+        const uintptr_t holderAddr = mem::CountMatches(holderSig, 2) == 1
+            ? mem::FindPattern(holderSig) : 0;
+        if (holderAddr)
+            oGetHolder = reinterpret_cast<GetHolder_t>(holderAddr);
+        else if (core::GetGameVersion().revision < 3400)
         {
             LOG_ERR("inventory: holder resolver signature NOT FOUND - inventory disabled.");
             return false;
         }
-        oGetHolder = reinterpret_cast<GetHolder_t>(holderAddr);
+        else
+        {
+            // TU 2.04+ resolves the controlled owner's holder through the
+            // validated player path; the legacy container resolver is unused.
+            LOG("inventory: legacy holder resolver unavailable; using the modern owner walk.");
+        }
 
         // --- Add-item primitives (all optional: without any one of them Add
         // Item is refused, and every other inventory feature still works).
@@ -3116,8 +3659,15 @@ namespace trinity::game
             "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC 20 48 8B D9 48 8B 09",
             "48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 83 EC",
         };
+        if (core::GetGameVersion().revision >= 4014)
+        {
+            const auto ctor = mem::FindAllMatches(kSig_TrItemValueCtor_TU207, 2);
+            if (ctor.size() == 1)
+                oItemValueCtor = reinterpret_cast<ItemValueCtor_t>(ctor[0]);
+        }
         for (const char* sig : kCtorSigs)
         {
+            if (core::GetGameVersion().revision >= 4014) break; // only the verified typed ctor on TU2.07
             const uintptr_t addr = mem::FindPattern(sig);
             const size_t matches = mem::CountMatches(sig, 4);
             if (addr && (matches == 1 || matches == 2))
@@ -3141,7 +3691,43 @@ namespace trinity::game
         if (commitAddr) oCommitPlacement = reinterpret_cast<CommitPlacement_t>(commitAddr);
         if (freeAddr)   oFreePlacements  = reinterpret_cast<FreePlacements_t>(freeAddr);
         if (dtorAddr)   oItemValueDtor   = reinterpret_cast<ItemValueDtor_t>(dtorAddr);
-        if (core::GetGameVersion().revision >= 3400)
+        if (core::GetGameVersion().revision >= 4014)
+        {
+            oCommitPlacement = nullptr;
+            oFreePlacements = nullptr;
+            const auto recipe = mem::FindAllMatches(kSig_AddItemRecipe_TU207, 2);
+            if (recipe.size() == 1)
+            {
+                const uintptr_t a = recipe[0];
+                oHolderInsert = reinterpret_cast<HolderInsert_t>(mem::ResolveCall(a + kOff_AddItemRecipe207_Plan));
+                oCommitPlacement207 = reinterpret_cast<CommitPlacement207_t>(mem::ResolveCall(a + kOff_AddItemRecipe207_Commit));
+                oHolderPlacementFlag = reinterpret_cast<HolderPlacementFlag_t>(mem::ResolveCall(a + kOff_AddItemRecipe207_Flag));
+                oBucketTypeForItem = reinterpret_cast<BucketTypeForItem_t>(mem::ResolveCall(a + kOff_AddItemRecipe207_Bucket));
+                oFreePlacements = reinterpret_cast<FreePlacements_t>(mem::ResolveCall(a + kOff_AddItemRecipe207_Free));
+                oItemValueDtor = reinterpret_cast<ItemValueDtor_t>(mem::ResolveCall(a + kOff_AddItemRecipe207_Dtor));
+                if (oHolderInsert && oCommitPlacement207 && oHolderPlacementFlag && oBucketTypeForItem &&
+                    oFreePlacements && oItemValueDtor)
+                {
+                    void* target = reinterpret_cast<void*>(oHolderInsert);
+                    void* original = nullptr;
+                    if (MH_CreateHook(target, reinterpret_cast<void*>(&hkHolderInsert), &original) == MH_OK)
+                    {
+                        // Publish the original before another thread can enter the detour.
+                        oHolderInsert = reinterpret_cast<HolderInsert_t>(original);
+                        if (MH_EnableHook(target) == MH_OK)
+                            g_insTarget = target;
+                        else
+                        {
+                            MH_RemoveHook(target);
+                            oHolderInsert = reinterpret_cast<HolderInsert_t>(target);
+                        }
+                    }
+                    LOG_OK("inventory: TU2.07 native add-item recipe resolved @ %p.", reinterpret_cast<void*>(a));
+                }
+            }
+            else LOG_WARN("inventory: TU2.07 add-item recipe not unique (%zu) - native Add Item disabled.", recipe.size());
+        }
+        else if (core::GetGameVersion().revision >= 3400)
         {
             oFreePlacements = nullptr;
             const auto recipe = mem::FindAllMatches(kSig_AddItemRecipe, 2);
@@ -3180,7 +3766,7 @@ namespace trinity::game
         if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"))
             oNtQueryInfoThread = reinterpret_cast<NtQueryInformationThread_t>(
                 GetProcAddress(ntdll, "NtQueryInformationThread"));
-        if (!oCommitPlacement || !oFreePlacements || !oNtQueryInfoThread)
+        if ((!oCommitPlacement && !oCommitPlacement4 && !oCommitPlacement207) || !oFreePlacements || !oNtQueryInfoThread)
             LOG_WARN("inventory: add-item path incomplete (commit=%d free=%d teb=%d)"
                      " - Add Item will be refused.",
                      oCommitPlacement ? 1 : 0, oFreePlacements ? 1 : 0,
@@ -3235,19 +3821,31 @@ namespace trinity::game
             }
         }
 
-        // Capture-hook the transaction COMMIT: this is what makes edits persist
-        // with no player action. Loading a save commits the server-authority
-        // containers before the client one exists, so this hook sees the server
-        // holder seconds after load - no pickup/drop needed. Must be installed
-        // before the save loads, which an ASI at process start always is.
-        // Optional: without it, edits still apply to the client mirror but the
-        // reconcile reverts them (the menu still lists/reads fine).
-        if (!mem::InstallHook("inventory: transaction commit", kSig_InvCommit, "",
-                              &hkCommit, &oCommit, &g_commitTarget, 4))
+        // TU2.07 captures containers through the recipe planner above. The old
+        // transaction signatures are not part of that native capture contract.
+        if (core::GetGameVersion().revision >= 4014)
         {
-            mem::InstallHook("inventory: transaction commit (legacy)", kSig_InvCommit_Legacy,
-                             "quantity edits will not persist (revert on reconcile)",
-                             &hkCommit, &oCommit, &g_commitTarget, 4);
+            if (!g_insTarget)
+                LOG_WARN("inventory: TU2.07 planner capture hook unavailable - "
+                         "authority holder must be resolved independently.");
+            else if (!oGetHolder)
+                LOG_WARN("inventory: TU2.07 planner capture has no holder resolver - "
+                         "authority holder must be resolved independently.");
+            else
+                LOG("inventory: TU2.07 planner capture installed; "
+                    "quantity edits still require a validated authority holder.");
+        }
+        else
+        {
+            // Legacy load-time capture records authority holders before the
+            // client container exists; keep its primary/fallback selection.
+            if (!mem::InstallHook("inventory: transaction commit", kSig_InvCommit, "",
+                                  &hkCommit, &oCommit, &g_commitTarget, 4))
+            {
+                mem::InstallHook("inventory: transaction commit (legacy)", kSig_InvCommit_Legacy,
+                                 "quantity edits will not persist (revert on reconcile)",
+                                 &hkCommit, &oCommit, &g_commitTarget, 4);
+            }
         }
 
         // Secondary capture path: fires on a real add/drop/buy, not at load.
@@ -3295,7 +3893,7 @@ namespace trinity::game
 
         // TU 2.02 wearer identity comes from native CharacterInfo, not equipment.
         // This resolves the table address once; callers only read resident rows.
-        if (core::GetGameVersion().revision < 3400)
+        if (core::GetGameVersion().revision < 3400 || ModernInfo())
             g_characterTableGlobal = FindTableGlobal("characterinfo");
 
         // The category tree (optional - without it everything lands in one group).
@@ -3335,6 +3933,10 @@ namespace trinity::game
         mem::RemoveHook(&g_expandTarget); // after the restore above, which
                                           // still calls its trampoline
         mem::RemoveHook(&g_evalWantedTarget);
+        mem::RemoveHook(&g_bountyRegisterTarget4014);
+        oCanRegisterBounty4014 = nullptr; g_clearBounty4014 = nullptr;
+        g_bountyServerVtable4014 = g_bountyFactionGlobal4014 = g_bountyRegisterReturn4014 = 0;
+        g_bountyAttempt4014 = {};
         // REMOVED (v1.4.5): g_registerCrimeTarget no longer exists
         g_holder.store(0);
         g_serverHolder.store(0);
@@ -3442,16 +4044,11 @@ namespace trinity::game
                 const char* catName = GetItemCategoryLabel(it);
                 Group* g = nullptr;
                 for (auto& cand : store.groups)
-                    if (_stricmp(cand.label, catName) == 0) { g = &cand; break; }
+                    if (SameGroup(cand, it, catName)) { g = &cand; break; }
                 if (!g)
                 {
                     Group ng{};
-                    ng.cat = it.cat;
-                    snprintf(ng.label, sizeof(ng.label), "%s", catName);
-                    ng.tab[0] = 0;
-                    uint16_t order = 9999;
-                    GetCategoryInfoByName(catName, &order, ng.icon, sizeof(ng.icon));
-                    ng.cat.order = order;
+                    DescribeGroup(ng, it, catName);
                     store.groups.push_back(std::move(ng));
                     g = &store.groups.back();
                 }
@@ -3466,10 +4063,7 @@ namespace trinity::game
                 });
 
             // Tab order, straight out of category info / _orderIndex.
-            std::sort(store.groups.begin(), store.groups.end(), [](const Group& a, const Group& b) {
-                if (a.cat.order != b.cat.order) return a.cat.order < b.cat.order;
-                return _stricmp(a.label, b.label) < 0;
-            });
+            std::sort(store.groups.begin(), store.groups.end(), GroupBefore);
 
             g_storages.push_back(std::move(store));
         }
@@ -3628,14 +4222,16 @@ namespace trinity::game
 
     bool Inventory::SetAllMaxStackSizes(bool enable, int64_t value)
     {
+        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return false;
         if (!g_itemTableGlobal) return false;
         uintptr_t table = 0;
         if (!ReadPtr(g_itemTableGlobal, &table)) return false;
-        uint32_t count = 0;
-        if (!Read32(table + kOff_ItemTable_Count, &count) || count == 0 || count > 65536) return false;
+        InfoTableView view{};
+        if (!ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) || view.count == 0 || view.count > 65536) return false;
+        const uint32_t count = view.count;
 
         const uintptr_t stackOff = kOff_ItemDef_MaxStackCount;    // 0x18 (i64)
-        const uintptr_t capOff   = kOff_ItemDef_ApplyMaxStackCap; // 0x111 (u8 bool)
+        const uintptr_t capOff = ItemCapOffset();
 
         if (g_stackCaptured.size() != count)
         {
@@ -3713,7 +4309,7 @@ namespace trinity::game
         int64_t maxS = 0;
         uint8_t cap = 0;
         Read64(def + kOff_ItemDef_MaxStackCount, &maxS);
-        Read8(def + kOff_ItemDef_ApplyMaxStackCap, &cap);
+        Read8(def + ItemCapOffset(), &cap);
         return (maxS > 1) || (cap == 1);
     }
 
@@ -3733,13 +4329,14 @@ namespace trinity::game
             // (ResolveCharacterTable), never by this name, which no resolver references.
             const bool tu204 = core::GetGameVersion().revision >= 3400;
             const uintptr_t coolOff = tu204 ? 0x158 : 0x70;
-            if (!g_characterTableGlobal && !tu204)
+            if (!g_characterTableGlobal && (!tu204 || ModernInfo()))
                 g_characterTableGlobal = FindTableGlobal("characterinfo");
             if (!g_characterTableGlobal) return false;
             uintptr_t table = 0;
             if (!ReadPtr(g_characterTableGlobal, &table)) return false;
-            uint32_t count = 0;
-            if (!Read32(table + kOff_ItemTable_Count, &count) || count == 0 || count > 65536) return false;
+            InfoTableView view{};
+            if (!ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) || view.count == 0 || view.count > 65536) return false;
+            const uint32_t count = view.count;
 
             if (!g_charCooltimesCaptured || g_origCharCooltimes.size() != count)
             {
@@ -3774,10 +4371,13 @@ namespace trinity::game
             struct Saved { int64_t cool[3]; int64_t respawn; };
             static std::vector<Saved> s_saved;
             uintptr_t table = 0;
-            uint32_t count = 0;
+            InfoTableView view{};
             if (!g_itemTableGlobal || !ReadPtr(g_itemTableGlobal, &table) ||
-                !Read32(table + kOff_ItemTable_Count, &count) || count == 0 || count > 65536)
+                !ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) || view.count == 0 || view.count > 65536)
                 return false;
+            const uint32_t count = view.count;
+            const uintptr_t cooldownOffset = ModernInfo() ? kOff_ItemDef_Cooltime_TU207 : 0x1D8;
+            const uintptr_t respawnOffset = ModernInfo() ? kOff_ItemDef_RespawnTimeSeconds_TU207 : 0x220;
             if (s_saved.size() != count)
             {
                 if (!enable) return false;
@@ -3786,8 +4386,8 @@ namespace trinity::game
                 {
                     uintptr_t def = 0, cool = 0;
                     if (!DefForRow(g_itemTableGlobal, static_cast<uint16_t>(row), &def)) continue;
-                    Read64(def + 0x220, &s_saved[row].respawn);
-                    if (ReadPtr(def + 0x1D8, &cool) && cool >= kMinPointer)
+                    Read64(def + respawnOffset, &s_saved[row].respawn);
+                    if (ReadPtr(def + cooldownOffset, &cool) && cool >= kMinPointer)
                         for (int k = 0; k < 3; ++k)
                             Read64(cool + k * 8, &s_saved[row].cool[k]);
                 }
@@ -3798,12 +4398,12 @@ namespace trinity::game
                 uintptr_t def = 0, cool = 0;
                 if (!DefForRow(g_itemTableGlobal, static_cast<uint16_t>(row), &def)) continue;
                 const Saved& saved = s_saved[row];
-                if (ReadPtr(def + 0x1D8, &cool) && cool >= kMinPointer)
+                if (ReadPtr(def + cooldownOffset, &cool) && cool >= kMinPointer)
                     for (int k = 0; k < 3; ++k)
                         if (saved.cool[k] > 0 && Write64(cool + k * 8, enable ? 0 : saved.cool[k]))
                             any = true;
                 if (saved.respawn > 0)
-                    Write64(def + 0x220, enable ? 0 : saved.respawn);
+                    Write64(def + respawnOffset, enable ? 0 : saved.respawn);
             }
             return any;
         }
@@ -3816,8 +4416,9 @@ namespace trinity::game
             if (!g_itemTableGlobal) return false;
             uintptr_t table = 0;
             if (!ReadPtr(g_itemTableGlobal, &table)) return false;
-            uint32_t count = 0;
-            if (!Read32(table + kOff_ItemTable_Count, &count) || count == 0 || count > 65536) return false;
+            InfoTableView view{};
+            if (!ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) || view.count == 0 || view.count > 65536) return false;
+            const uint32_t count = view.count;
 
             if (!g_cooltimesCaptured || g_origCooltimes.size() != count)
             {
@@ -3893,7 +4494,7 @@ namespace trinity::game
         // was already set to targetSlots, so targetSlots-defSlots==0), which
         // locked every row past row 2 behind padlocks and caused the server
         // Free-Space Gate to reject all vendor purchases. See XeTrinityz-reference.
-        bool ApplySlotCapToHolder(uintptr_t holder, bool enable, uint16_t value)
+        bool ApplySlotCapToHolderInRealm(uintptr_t holder, bool enable, uint16_t value, const NativeAddPair* pair = nullptr)
         {
             if (!HolderLooksValid(holder)) return false;
             uintptr_t buckets = 0;
@@ -3904,6 +4505,7 @@ namespace trinity::game
             bool any = false;
             for (uint32_t b = 0; b < bcount; ++b)
             {
+                if (pair && !NativeAddPairCurrent(*pair)) return false;
                 uintptr_t bucket = 0;
                 if (!ReadPtr(buckets + static_cast<uintptr_t>(b) * 8, &bucket)) break;
                 if (bucket < kMinPointer) continue;
@@ -3957,6 +4559,7 @@ namespace trinity::game
                     if (Read16(bucket + kOff_InvBucket_MaxSlots, &cap) &&
                         cap == static_cast<uint16_t>(defSlots + expand))
                     {
+                        if (pair && !NativeAddPairCurrent(*pair)) return false;
                         GrowSlotArray(bucket, cap);
                         any = true;
                         continue;
@@ -3988,10 +4591,13 @@ namespace trinity::game
                 }
 
                 int err = 0;
+                if (pair && !NativeAddPairCurrent(*pair)) return false;
                 if (oSetExpandSlots20202)
                     oSetExpandSlots20202(reinterpret_cast<void*>(holder), &err, type, expand);
                 else if (oSetExpandSlots)
                     oSetExpandSlots(reinterpret_cast<void*>(holder), &err, nullptr, type, expand);
+                if (ModernInfo() && err != 0) return false;
+                if (pair && !NativeAddPairCurrent(*pair)) return false;
 
                 // Guarantee maxSlots and expandSlots are updated on ALL buckets
                 // (including Food/Provisions, Materials, Crafting which have no InventoryInfo row)
@@ -4011,13 +4617,42 @@ namespace trinity::game
             return any;
         }
 
+        bool ApplySlotCapToHolder(uintptr_t holder, bool enable, uint16_t value)
+        {
+            if (!InventoryWritesAllowed()) return false;
+            const uintptr_t client = CurrentHolder(), server = ServerHolder();
+            if (!holder || (holder != client && holder != server)) return false;
+            Inventory::RealmState previous{};
+            if (!Inventory::SwitchRealm(holder == server && holder != client ? 1 : 0, previous)) return false;
+            bool applied = false, restored = false;
+            __try { applied = ApplySlotCapToHolderInRealm(holder, enable, value); }
+            __finally { restored = Inventory::RestoreRealm(previous); }
+            return applied && restored;
+        }
+
+        bool ApplyNativePairSlotCap(const NativeAddPair& pair, bool server, bool enable, uint16_t value)
+        {
+            if (!InventoryWritesAllowed() || !NativeAddPairCurrent(pair)) return false;
+            Inventory::RealmState previous{};
+            if (!Inventory::SwitchRealm(server ? 1 : 0, previous)) return false;
+            bool applied = false, restored = false;
+            __try
+            {
+                if (NativeAddPairCurrent(pair))
+                    applied = ApplySlotCapToHolderInRealm(server ? pair.server.holder : pair.client.holder, enable, value, &pair);
+            }
+            __finally { restored = Inventory::RestoreRealm(previous); }
+            return applied && restored;
+        }
+
         bool SetAllTableMaxSlots(bool enable, uint16_t value)
         {
             if (!g_invTableGlobal) return false;
             uintptr_t table = 0;
             if (!ReadPtr(g_invTableGlobal, &table) || table < kMinPointer) return false;
-            uint32_t count = 0;
-            if (!Read32(table + kOff_ItemTable_Count, &count) || count == 0 || count > 4096) return false;
+            InfoTableView view{};
+            if (!ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) || view.count == 0 || view.count > 4096) return false;
+            const uint32_t count = view.count;
 
             static std::vector<uint16_t> s_origTableMax;
             static std::vector<uint16_t> s_origTableDef;
@@ -4032,8 +4667,8 @@ namespace trinity::game
                     uintptr_t def = 0;
                     if (!DefForRow(g_invTableGlobal, static_cast<uint16_t>(row), &def)) continue;
                     uint16_t m = 0, d = 0;
-                    Read16(def + kOff_InvDef_MaxSlots, &m);
-                    Read16(def + kOff_InvDef_DefSlots, &d);
+                    Read16(def + InventoryMaxOffset(), &m);
+                    Read16(def + InventoryDefaultOffset(), &d);
                     s_origTableMax[row] = m;
                     s_origTableDef[row] = d;
                 }
@@ -4060,20 +4695,20 @@ namespace trinity::game
                 // 1000) hit curM == finalM on the first apply and left def at its
                 // vanilla value forever (live: row 7 stuck at def=240).
                 uint16_t curM = 0, curD = 0;
-                const bool maxOk = Read16(def + kOff_InvDef_MaxSlots, &curM) && curM == finalM;
+                const bool maxOk = Read16(def + InventoryMaxOffset(), &curM) && curM == finalM;
                 uint16_t finalD = enable ? finalM : s_origTableDef[row];
-                const bool defOk = Read16(def + kOff_InvDef_DefSlots, &curD) && curD == finalD;
+                const bool defOk = Read16(def + InventoryDefaultOffset(), &curD) && curD == finalD;
                 if (maxOk && defOk)
                     continue;
-                if (!maxOk && Write16(def + kOff_InvDef_MaxSlots, finalM))
+                if (!maxOk && Write16(def + InventoryMaxOffset(), finalM))
                     any = true;
                 // The storage UI renders "used / _defaultSlotCount" (+0x48), not
                 // /_maxSlotCount. Live-confirmed on TU 2.04.02: every table max
                 // and bucket cap showed 700 while the game still displayed
                 // 156/240. Raise the default column too, so the denominator the
                 // player actually sees follows the raised cap.
-                if (Read16(def + kOff_InvDef_DefSlots, &curD) && curD != finalD &&
-                    Write16(def + kOff_InvDef_DefSlots, finalD))
+                if (Read16(def + InventoryDefaultOffset(), &curD) && curD != finalD &&
+                    Write16(def + InventoryDefaultOffset(), finalD))
                 {
                     any = true;
                     ++rowsWritten;
@@ -4089,14 +4724,27 @@ namespace trinity::game
 
     bool Inventory::SetAllSlotSizes(bool enable, int value)
     {
+        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return false;
         if (value < 1) value = 1;
         if (value > 700) value = 700;
         const uint16_t v = static_cast<uint16_t>(value);
 
         bool any = false;
         if (SetAllTableMaxSlots(enable, v)) any = true; // Sets InventoryInfo table denominator so UI renders 700!
-        if (ApplySlotCapToHolder(CurrentHolder(), enable, v)) any = true;
-        if (ApplySlotCapToHolder(ServerHolder(), enable, v))  any = true;
+        if (ModernInfo())
+        {
+            NativeAddPair pair{};
+            if (ResolveNativeAddPair(pair))
+            {
+                if (ApplyNativePairSlotCap(pair, true, enable, v)) any = true;
+                if (ApplyNativePairSlotCap(pair, false, enable, v)) any = true;
+            }
+        }
+        else
+        {
+            if (ApplySlotCapToHolder(CurrentHolder(), enable, v)) any = true;
+            if (ApplySlotCapToHolder(ServerHolder(), enable, v)) any = true;
+        }
 
         // Restores are one-shot: once every live bucket has been put back,
         // the captures have served their purpose, and holding them would only
@@ -4115,6 +4763,7 @@ namespace trinity::game
     // builds its buckets from these rows.
     void Inventory::StampSlotTableForLoad(int value)
     {
+        if (!InventoryWritesAllowed()) return;
         if (value < 1) value = 1;
         if (value > 700) value = 700;
         __try { SetAllTableMaxSlots(true, static_cast<uint16_t>(value)); }
@@ -4126,6 +4775,7 @@ namespace trinity::game
     // on the render thread.
     void Inventory::RequestSlotApply()
     {
+        if (!InventoryWritesAllowed()) return;
         g_slotDirty.store(true, std::memory_order_release);
     }
 
@@ -4499,6 +5149,7 @@ namespace trinity::game
 
     void Inventory::Tick()
     {
+        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return;
         static std::atomic_flag busy = ATOMIC_FLAG_INIT;
         if (busy.test_and_set(std::memory_order_acquire)) return;
         __try
@@ -4651,6 +5302,7 @@ namespace trinity::game
 
     bool Inventory::SetQuantity(int st, int cat, int idx, int64_t value)
     {
+        if (!InventoryWritesAllowed()) return false;
         Item* ip = ItemAt(st, cat, idx);
         if (!ip) return false;
         if (value < 0) value = 0;
@@ -4752,19 +5404,23 @@ namespace trinity::game
     static uintptr_t ResolveCharacterTable()
     {
         if (g_characterTableGlobal) return g_characterTableGlobal;
+        if (ModernInfo())
+        {
+            g_characterTableGlobal = FindTableGlobal("characterinfo");
+            return g_characterTableGlobal;
+        }
         static ULONGLONG s_lastTry = 0;
         const ULONGLONG now = GetTickCount64();
         if (!g_itemTableGlobal || now - s_lastTry < 2000) return 0;
         s_lastTry = now;
         for (uintptr_t g = g_itemTableGlobal - 0x400; g <= g_itemTableGlobal + 0x400; g += 8)
         {
-            uintptr_t table = 0, defs = 0, def = 0, key = 0, text = 0;
-            uint32_t count = 0;
+            uintptr_t table = 0, def = 0, key = 0, text = 0;
+            InfoTableView view{};
             char name[8]{};
             if (ReadPtr(g, &table) && table >= kMinPointer &&
-                Read32(table + kOff_ItemTable_Count, &count) && count > 0 && count <= 65536 &&
-                ReadPtr(table + kOff_ItemTable_Defs, &defs) && defs >= kMinPointer &&
-                ReadPtr(defs, &def) && def >= kMinPointer &&
+                ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) && view.count > 0 && view.count <= 65536 &&
+                (def = view.Row(0)) >= kMinPointer &&
                 ReadPtr(def, &key) && key >= kMinPointer &&
                 ReadPtr(key, &text) && text >= kMinPointer &&
                 ReadCString(text, name, sizeof(name)) && strcmp(name, "Kliff") == 0)
@@ -4789,7 +5445,7 @@ namespace trinity::game
             if (!ReadPtr(comp + kOff_EquipComp_Owner, &owner) || owner < kMinPointer) return -1;
 
             if (core::GetGameVersion().revision >= 3400)
-                return ReadNativeCharacterIdentity(owner, ResolveCharacterTable(), 0);
+                return ReadNativeCharacterIdentity(owner, ResolveCharacterTable(), 0, ModernInfo());
             if (core::GetGameVersion().revision >= 2800)
                 return ReadNativeCharacterIdentity(owner, g_characterTableGlobal);
 
@@ -5198,12 +5854,44 @@ namespace trinity::game
         return -1; // Loading/unknown must not silently select Kliff.
     }
 
-    bool Inventory::WriteRealmFlags(uintptr_t flagAddress, uint8_t value) { return WriteRealmFlagsImpl(flagAddress, value); }
-    uintptr_t Inventory::RealmFlagAddress(uint8_t* outVal) { return RealmFlagAddr(outVal); }
+
+    bool Inventory::SwitchRealm(uint8_t value, RealmState& previous)
+    {
+        previous = {};
+        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return false;
+        const uintptr_t heapFlag = RealmHeapFlagAddr();
+        if (!heapFlag) return false;
+        return detail::SwitchRealmBytes(heapFlag, RealmGlobalsFlagAddr(heapFlag), value, previous);
+    }
+
+    bool Inventory::RestoreRealm(const RealmState& previous)
+    {
+        if (!previous.heapFlag) return false;
+        return detail::RestoreRealmBytes(previous);
+    }
 
     namespace
     {
         // --- Add item: the game's own create path (see offsets.h) ------------
+        uintptr_t BucketForType(uintptr_t holder, uint16_t type)
+        {
+            if (type == kInvSlot_EmptyType || !HolderLooksValid(holder)) return 0;
+            uintptr_t buckets = 0;
+            uint32_t count = 0;
+            if (!ReadPtr(holder + kOff_InvHolder_Buckets, &buckets) || buckets < kMinPointer ||
+                !Read32(holder + kOff_InvHolder_Count, &count) || count == 0 || count > 4096)
+                return 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uintptr_t bucket = 0;
+                uint16_t bucketType = kInvSlot_EmptyType;
+                if (ReadPtr(buckets + static_cast<uintptr_t>(i) * 8, &bucket) && bucket >= kMinPointer &&
+                    Read16(bucket + kOff_InvBucket_Type, &bucketType) && bucketType == type)
+                    return bucket;
+            }
+            return 0;
+        }
+
 
         // The holder bucket this item belongs in, chosen the way the game
         // chooses it: the item def's own default storage vs bucket+0x10.
@@ -5266,7 +5954,8 @@ namespace trinity::game
             uint8_t tag = 0;
             if (!Read8(tagObj + 1, &tag)) return 0;
             uintptr_t owner = container;
-            if ((tag & 0xF7) != 0 &&
+            const bool needsPossessor = ModernInfo() ? tag != 0 : (tag & 0xF7) != 0;
+            if (needsPossessor &&
                 (!ReadPtr(container + kOff_Owner_Possessor, &owner) || owner < kMinPointer))
                 return 0;
             uintptr_t sub = 0, alloc = 0;
@@ -5275,39 +5964,26 @@ namespace trinity::game
             return alloc;
         }
 
-        bool IsWearableGear(const char* k)
+        bool IsWearableGear(const char* key)
         {
-            if (!k || !k[0]) return false;
-            if (strstr(k, "Money") || strstr(k, "Silver") || strstr(k, "Gold") ||
-                strstr(k, "Pack") || strstr(k, "Chest") || strstr(k, "Reward") ||
-                strstr(k, "Potion") || strstr(k, "Food") || strstr(k, "Material") ||
-                strstr(k, "Stone") || strstr(k, "Ore") || strstr(k, "Herb") ||
-                strstr(k, "Seed") || strstr(k, "Cell") || strstr(k, "Artifact") ||
-                strstr(k, "Scroll") || strstr(k, "Book") || strstr(k, "Token") ||
-                strstr(k, "Item_Skill") || strstr(k, "Ticket") || strstr(k, "Feed") ||
-                strstr(k, "Meat") || strstr(k, "Fish") || strstr(k, "Dish") ||
-                strstr(k, "Document") || strstr(k, "Notice") || strstr(k, "Letter") ||
-                strstr(k, "Diary") || strstr(k, "Report") || strstr(k, "Recipe") ||
-                strstr(k, "Key") || strstr(k, "Quest") || strstr(k, "Map") ||
-                strstr(k, "Trade") || strstr(k, "Goods") || strstr(k, "Cargo") ||
-                strstr(k, "Crate") || strstr(k, "Unpack") || strstr(k, "Prop") ||
-                strstr(k, "Doll") || strstr(k, "Toy") || strstr(k, "Figurine") ||
-                strstr(k, "Statue") || strstr(k, "Ceramic") || strstr(k, "Vase") ||
-                strstr(k, "Jar") || strstr(k, "Goblet") || strstr(k, "Bowl") ||
-                strstr(k, "Candelabra") || strstr(k, "Decor") || strstr(k, "Breakable"))
-                return false;
-
-            return (strstr(k, "Sword") || strstr(k, "Shield") || strstr(k, "Bow") ||
-                    strstr(k, "Armor") || strstr(k, "Helm") || strstr(k, "Helmet") ||
-                    strstr(k, "Cloak") || strstr(k, "Glove") || strstr(k, "Boot") ||
-                    strstr(k, "Shoe") || strstr(k, "Ring") || strstr(k, "Necklace") ||
-                    strstr(k, "Earring") || strstr(k, "Belt") || strstr(k, "Axe") ||
-                    strstr(k, "Mace") || strstr(k, "Hammer") || strstr(k, "Spear") ||
-                    strstr(k, "Dagger") || strstr(k, "Rapier") || strstr(k, "Barding") ||
-                    strstr(k, "Saddle") || strstr(k, "Chamfron") || strstr(k, "Stirrup") ||
-                    strstr(k, "Mask") || strstr(k, "Visione") || strstr(k, "Costume") ||
-                    strstr(k, "Outfit") || strstr(k, "Headgear") || strstr(k, "Lantern") ||
-                    strstr(k, "Weapon") || strstr(k, "Equip") || strstr(k, "Plate"));
+            if (!key || !*key) return false;
+            constexpr const char* excluded[] = {
+                "Money", "Silver", "Gold", "Pack", "Chest", "Reward", "Potion", "Food", "Material",
+                "Stone", "Ore", "Herb", "Seed", "Cell", "Artifact", "Scroll", "Book", "Token",
+                "Item_Skill", "Ticket", "Feed", "Meat", "Fish", "Dish", "Document", "Notice",
+                "Letter", "Diary", "Report", "Recipe", "Key", "Quest", "Map", "Trade", "Goods",
+                "Cargo", "Crate", "Unpack", "Prop", "Doll", "Toy", "Figurine", "Statue",
+                "Ceramic", "Vase", "Jar", "Goblet", "Bowl", "Candelabra", "Decor", "Breakable"
+            };
+            for (const char* word : excluded) if (ContainsSubstringCi(key, word)) return false;
+            constexpr const char* equipment[] = {
+                "Sword", "Shield", "Bow", "Armor", "Helm", "Helmet", "Cloak", "Glove", "Boot",
+                "Shoe", "Ring", "Necklace", "Earring", "Belt", "Axe", "Mace", "Hammer", "Spear",
+                "Dagger", "Rapier", "Barding", "Saddle", "Chamfron", "Stirrup", "Mask", "Visione",
+                "Costume", "Outfit", "Headgear", "Lantern", "Weapon", "Equip", "Plate"
+            };
+            for (const char* word : equipment) if (ContainsSubstringCi(key, word)) return true;
+            return false;
         }
 
         // Build + plan + commit + free, with the realm already switched by the
@@ -5320,7 +5996,12 @@ namespace trinity::game
         int AddInRealm(uintptr_t holder, uintptr_t container, uintptr_t bucket,
                        uint16_t typeId, int64_t qty, int64_t id, uintptr_t def, const char* realm)
         {
+            if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return 0;
             const bool tu204 = core::GetGameVersion().revision >= 3400;
+            const bool tu207 = ModernInfo();
+            if (tu207 && (!oItemValueCtor || !oItemValueDtor || !oHolderInsert || !oCommitPlacement207 ||
+                !oBucketTypeForItem || !oHolderPlacementFlag || !oFreePlacements)) return 0;
+            if (tu207 && (!HolderLooksValid(holder) || HolderForContainer(container) != holder)) return 0;
             alignas(16) uint8_t itemVal[kItemVal_Size] = {}; // ZEROED: the ctor
             // leaves holes (+0x0C, +0x3A, +0x54, +0x8A..) that would otherwise
             // reach the live slot - the game only gets away with an
@@ -5333,14 +6014,12 @@ namespace trinity::game
             volatile uint32_t nPlaced = 0;   // placements the planner produced
             volatile bool built = false, planned = false, excepted = false;
 
-            RepairUsedSlots(holder);
-
-            // Auto-expand bucket if full so AddItem never fails due to full container
-            uint16_t used = 0, maxS = 0;
-            if (Read16(bucket + kOff_InvBucket_UsedSlots, &used) &&
-                Read16(bucket + kOff_InvBucket_MaxSlots, &maxS))
+            if (!tu207)
             {
-                if (used >= maxS)
+                RepairUsedSlots(holder);
+                uint16_t used = 0, maxS = 0;
+                if (Read16(bucket + kOff_InvBucket_UsedSlots, &used) &&
+                    Read16(bucket + kOff_InvBucket_MaxSlots, &maxS) && used >= maxS)
                 {
                     const uint16_t targetCap = (used + 64 > 700) ? 700 : static_cast<uint16_t>(used + 64);
                     ApplySlotCapToHolder(holder, true, targetCap);
@@ -5354,7 +6033,7 @@ namespace trinity::game
                     oItemValueCtor(itemVal, &typeId, qty);
                     built = true;
                     *reinterpret_cast<int64_t*>(itemVal + kOff_ItemVal_InstanceId) = id;
-                    if (tu204) *reinterpret_cast<uint16_t*>(itemVal + kOff_ItemVal_Subtype) = 0;
+                    if (tu204 && !tu207) *reinterpret_cast<uint16_t*>(itemVal + kOff_ItemVal_Subtype) = 0;
                 }
                 else
                 {
@@ -5384,13 +6063,13 @@ namespace trinity::game
                 // the planner deep-copies this vector, and an uninitialised
                 // capacity corrupts the heap (a delayed, misleading crash).
 
+                planned = true; // zero-initialized output is cleaned even if the planner faults
                 if (tu204)
                     oHolderInsert(reinterpret_cast<void*>(bucket), &err,
                                   reinterpret_cast<void*>(container), arr, 0, out, 0, 0, 1);
                 else
                     oHolderInsert(reinterpret_cast<void*>(holder), &err,
                                   reinterpret_cast<void*>(container), arr, 0, out, 1, 1, 0);
-                planned = true;
 
                 if (err == 0)
                 {
@@ -5399,12 +6078,30 @@ namespace trinity::game
                     nPlaced = n;
                     const uintptr_t placementStride = core::GetPlacementStride();
                     const uintptr_t slotIdxOffset   = core::GetPlacementSlotIdxOffset();
-                    for (uint32_t i = 0; i < n && p0 >= kMinPointer; ++i)
+                    const bool placementsValid = !tu207 || (n > 0 && n <= 8192 &&
+                        info_keys_detail::Span(p0, size_t{n} * placementStride));
+                    if (!placementsValid) err = -1;
+                    for (uint32_t i = 0; placementsValid && i < n && p0 >= kMinPointer; ++i)
                     {
                         const uintptr_t p = p0 + static_cast<uintptr_t>(i) * placementStride;
                         const uint16_t slotIdx =
                             *reinterpret_cast<uint16_t*>(p + slotIdxOffset);
                         int err2 = 0;
+                        if (tu207)
+                        {
+                            uint16_t placementType = 0;
+                            if (!Read16(p + kOff_InvSlot_TypeId, &placementType)) break;
+                            uint16_t bucketType = kInvSlot_EmptyType;
+                            oBucketTypeForItem(reinterpret_cast<void*>(holder), &bucketType, placementType, 0);
+                            const uintptr_t targetBucket = BucketForType(holder, bucketType);
+                            if (!targetBucket) break;
+                            const uint8_t flag = oHolderPlacementFlag(reinterpret_cast<void*>(holder));
+                            oCommitPlacement207(reinterpret_cast<void*>(targetBucket), &err2,
+                                                reinterpret_cast<void*>(p), slotIdx, flag);
+                            if (err2 == 0) ++committed;
+                            else if (!firstErr2) firstErr2 = err2;
+                            continue;
+                        }
                         if (tu204)
                         {
                             oCommitPlacement4(reinterpret_cast<void*>(holder), &err2,
@@ -5536,9 +6233,11 @@ namespace trinity::game
                          realm, typeId, err, (unsigned)nPlaced, firstErr2, built ? 1 : 0, planned ? 1 : 0);
 
             // Freed in the target realm, exactly once each, whatever happened.
-            if (planned) { __try { oFreePlacements(out); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
-            if (built && oItemValueDtor && (committed == 0 || tu204)) { __try { oItemValueDtor(itemVal); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
-            return committed;
+            if (planned) { __try { oFreePlacements(out); } __except (EXCEPTION_EXECUTE_HANDLER) { excepted = true; } }
+            if (built && oItemValueDtor && (committed == 0 || tu204))
+            { __try { oItemValueDtor(itemVal); } __except (EXCEPTION_EXECUTE_HANDLER) { excepted = true; } }
+            return !excepted && committed > 0 && (!tu207 || (err == 0 && !firstErr2 && committed == nPlaced))
+                ? committed : 0;
         }
 
         // One holder, switching the realm around the whole operation.
@@ -5553,38 +6252,78 @@ namespace trinity::game
                 LOG_WARN("inventory: add[%s] %u: holder has no container", realm, typeId);
                 return false;
             }
-            const uintptr_t bucket = BucketForItem(holder, def);
-            if (!bucket)
+            const bool modern = ModernInfo();
+            if (modern && (!oBucketTypeForItem || HolderForContainer(container) != holder)) return false;
+            const uintptr_t legacyBucket = modern ? 0 : BucketForItem(holder, def);
+            if (!modern && !legacyBucket) return false;
+
+            Inventory::RealmState previous{};
+            if (!Inventory::SwitchRealm(serverRealm ? 1 : 0, previous))
             {
-                uint16_t want = 0;
-                Read16(def + kOff_ItemDef_BucketType, &want);
-                LOG_WARN("inventory: add[%s] %u: no bucket of type %u in holder",
-                         realm, typeId, want);
+                LOG_WARN("inventory: add[%s] %u: realm selectors unavailable", realm, typeId);
                 return false;
             }
 
-            uint8_t flagVal = 0xFF; // 0xFF = chain broke before the byte was read
-            const uintptr_t flagAddr = RealmFlagAddr(&flagVal);
-            if (!flagAddr)
+            int committed = 0;
+            bool restored = false;
+            __try
             {
-                LOG_WARN("inventory: add[%s] %u: realm flag unresolved (byte=0x%02X)",
-                         realm, typeId, flagVal);
-                return false;
+                __try
+                {
+                    uintptr_t bucket = legacyBucket;
+                    if (modern)
+                    {
+                        uint16_t type = kInvSlot_EmptyType;
+                        oBucketTypeForItem(reinterpret_cast<void*>(holder), &type, typeId, 0);
+                        bucket = BucketForType(holder, type);
+                    }
+                    if (bucket)
+                        committed = AddInRealm(holder, container, bucket, typeId, qty, id, def, realm);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) { committed = 0; }
             }
-            uint8_t prev = 0;
-            if (!RawRead8(flagAddr, &prev)) return false;
-            if (!WriteRealmFlagsImpl(flagAddr, serverRealm ? 1 : 0))
+            __finally { restored = Inventory::RestoreRealm(previous); }
+            return restored && committed > 0;
+        }
+
+        uintptr_t ResolveAddBucketInRealm(uintptr_t holder, uint16_t typeId, uint8_t realm)
+        {
+            Inventory::RealmState previous{};
+            if (!Inventory::SwitchRealm(realm, previous)) return 0;
+            uintptr_t bucket = 0;
+            bool restored = false;
+            __try
             {
-                LOG_WARN("inventory: add[%s] %u: realm flag not writable", realm, typeId);
-                return false;
+                __try
+                {
+                    uint16_t type = kInvSlot_EmptyType;
+                    oBucketTypeForItem(reinterpret_cast<void*>(holder), &type, typeId, 0);
+                    bucket = BucketForType(holder, type);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) { bucket = 0; }
             }
+            __finally { restored = Inventory::RestoreRealm(previous); }
+            return restored ? bucket : 0;
+        }
 
-            const int committed = AddInRealm(holder, container, bucket, typeId, qty, id, def, realm);
-
-            // Never skipped: leaving a game thread in the wrong realm would
-            // corrupt whatever it touches next.
-            WriteRealmFlagsImpl(flagAddr, prev);
-            return committed > 0;
+        int64_t AllocateAuthorityItemId(uintptr_t container)
+        {
+            Inventory::RealmState previous{};
+            if (!Inventory::SwitchRealm(1, previous)) return 0;
+            int64_t id = 0;
+            bool restored = false;
+            __try
+            {
+                __try
+                {
+                    const uintptr_t allocator = IdAllocator(container);
+                    if (allocator) id = _InterlockedIncrement64(
+                        reinterpret_cast<volatile int64_t*>(allocator + kOff_IdAlloc_Counter));
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) { id = 0; }
+            }
+            __finally { restored = Inventory::RestoreRealm(previous); }
+            return restored ? id : 0;
         }
 
         int64_t FindMaxInstanceId(uintptr_t holder)
@@ -6116,8 +6855,14 @@ namespace trinity::game
 
         bool CommitAdd(uint16_t typeId, int64_t qty)
         {
-            // Stack-merge fast path: if this item already exists as a stack,
-            // bump the quantity in both copies - the proven live path.
+            const uint16_t revision = core::GetGameVersion().revision;
+            if (!core::GetGameVersion().isSupported || revision > 4014 || !typeId || typeId == kInvSlot_EmptyType || qty <= 0)
+            {
+                LOG_WARN("inventory: add item %u x%lld - unsupported version or invalid queued request.", typeId, static_cast<long long>(qty));
+                return false;
+            }
+            // Legacy raw merge/copy is never entered by the typed TU207 path.
+            if (revision < 4014)
             {
                 const char* mergeReason = "";
                 if (TryStackMerge(typeId, qty, &mergeReason))
@@ -6129,32 +6874,81 @@ namespace trinity::game
                 LOG_INFO("inventory: stack-merge not applicable (%s) - using the native add path.",
                          mergeReason);
             }
-            const bool ready = oHolderInsert && oCommitPlacement &&
-                               (core::GetGameVersion().revision < 3400 || oCommitPlacement4) &&
-                               oFreePlacements && oNtQueryInfoThread;
+            const bool nativeCommit = revision >= 4014
+                ? oItemValueCtor && oItemValueDtor && oCommitPlacement207 && oHolderPlacementFlag && oBucketTypeForItem
+                : revision >= 3400 ? oCommitPlacement4 != nullptr : oCommitPlacement != nullptr;
+            const bool ready = oHolderInsert && nativeCommit && oFreePlacements && oNtQueryInfoThread;
             uintptr_t def = 0;
             const bool haveDef = DefForRow(g_itemTableGlobal, typeId, &def);
-            const uintptr_t clientH = CurrentHolder();
-            uintptr_t serverH = ServerHolder();
-            if (!ready || !haveDef || !clientH)
+            NativeAddPair pair{};
+            const bool modern = ModernInfo();
+            const bool havePair = !modern || ResolveNativeAddPair(pair);
+            const uintptr_t clientH = modern ? pair.client.holder : CurrentHolder();
+            uintptr_t serverH = modern ? pair.server.holder : ServerHolder();
+            if (!ready || !haveDef || !clientH || !havePair)
             {
-                LOG_WARN("inventory: add item %u x%lld - not ready (ready=%d client=%p server=%p def=%p ctor=%d ins=%d commit=%d free=%d teb=%d)",
+                LOG_WARN("inventory: add item %u x%lld - not ready (ready=%d client=%p server=%p def=%p ctor=%d ins=%d commit=%d free=%d teb=%d pair=%d)",
                          typeId, static_cast<long long>(qty),
                          ready ? 1 : 0,
                          reinterpret_cast<void*>(clientH), reinterpret_cast<void*>(serverH),
                          reinterpret_cast<void*>(def),
-                         oItemValueCtor ? 1 : 0, oHolderInsert ? 1 : 0, oCommitPlacement ? 1 : 0,
-                         oFreePlacements ? 1 : 0, oNtQueryInfoThread ? 1 : 0);
+                         oItemValueCtor ? 1 : 0, oHolderInsert ? 1 : 0, nativeCommit ? 1 : 0,
+                         oFreePlacements ? 1 : 0, oNtQueryInfoThread ? 1 : 0, havePair ? 1 : 0);
                 return false;
             }
 
             // For wearable equipment (weapons, armor, accessories), enforce qty = 1 so they can be equipped individually
             char itemKey[96] = "";
-            KeyForType(typeId, itemKey, sizeof(itemKey));
+            if (!KeyForType(typeId, itemKey, sizeof(itemKey)) && ModernInfo())
+            {
+                LOG_WARN("inventory: add item %u x%lld - authored item key unavailable or stale.", typeId, static_cast<long long>(qty));
+                return false;
+            }
 
             if (IsWearableGear(itemKey))
             {
                 qty = 1;
+            }
+
+            if (ModernInfo())
+            {
+                // TU2.07 never fabricates an instance ID, appends raw rows, or
+                // falls back to a client-only item when authority is unknown.
+                if (!NativeAddPairCurrent(pair) || !RealmHeapFlagAddr())
+                {
+                    LOG_WARN("inventory: add item %u - native owner pair stale or realm TLS unavailable.", typeId);
+                    return false;
+                }
+                if (!ResolveAddBucketInRealm(serverH, typeId, 1) || !ResolveAddBucketInRealm(clientH, typeId, 0))
+                {
+                    LOG_WARN("inventory: add item %u - native storage routing unavailable in one realm.", typeId);
+                    return false;
+                }
+                if (!NativeAddPairCurrent(pair))
+                {
+                    LOG_WARN("inventory: add item %u - native owner pair changed before ID allocation.", typeId);
+                    return false;
+                }
+                const int64_t id = AllocateAuthorityItemId(pair.server.owner);
+                if (id <= 0 || id <= FindMaxInstanceId(clientH) || id <= FindMaxInstanceId(serverH))
+                {
+                    LOG_WARN("inventory: add item %u - authority did not issue a new instance ID.", typeId);
+                    return false;
+                }
+                if (!NativeAddPairCurrent(pair) || !AddIntoHolder(serverH, true, typeId, qty, id, def))
+                {
+                    LOG_WARN("inventory: add item %u - authority placement failed or owner pair changed.", typeId);
+                    return false;
+                }
+                if (!NativeAddPairCurrent(pair) || !AddIntoHolder(clientH, false, typeId, qty, id, def))
+                {
+                    LOG_WARN("inventory: native add %u committed to authority but client placement failed.", typeId);
+                    return false;
+                }
+                LOG_OK("inventory: native add %u x%lld committed in both realms (instance=%lld).",
+                    typeId, static_cast<long long>(qty), static_cast<long long>(id));
+                RefreshImpl(true);
+                return true;
             }
 
             // Instance ID allocation
@@ -6387,6 +7181,11 @@ namespace trinity::game
         void RunBulkAdd()
         {
             if (!g_bulkActive.load(std::memory_order_acquire)) return;
+            if (ModernInfo())
+            {
+                char probe[1]{}; bool pending = false;
+                if (!ModernItemKey(0, probe, sizeof(probe), &pending) && pending) return;
+            }
 
             // Drain a bounded slice per game tick so we never stutter the frame.
             // 4 adds per tick = 240/sec at 60 FPS - smooth, fast, safe.
@@ -6414,6 +7213,16 @@ namespace trinity::game
         // Runs on the GAME thread, from Tick().
         void RunPendingAdd()
         {
+            bool havePending = g_bulkActive.load(std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> lk(g_singleAddMutex);
+                havePending = havePending || !g_singleAddQueue.empty();
+            }
+            if (havePending && ModernInfo())
+            {
+                char probe[1]{}; bool pending = false;
+                if (!ModernItemKey(0, probe, sizeof(probe), &pending) && pending) return;
+            }
             std::vector<AddRequest> toProcess;
             {
                 std::lock_guard<std::mutex> lk(g_singleAddMutex);
@@ -6489,10 +7298,16 @@ namespace trinity::game
         std::vector<Group> g_catalog;
         bool g_catalogBuilt = false;
         int  g_catalogDiagState = 0;
+        uint64_t g_catalogKeyEpoch = 0;
+        uintptr_t g_catalogWorld = 0, g_catalogTable = 0, g_catalogRows = 0;
+        uint32_t g_catalogRowCount = 0;
+        bool g_catalogNamesReady = false;
+        uint32_t g_catalogNextRow = 0;
+        ULONGLONG g_catalogLastSlice = 0;
 
         void BuildCatalog()
         {
-            if (g_catalogBuilt) return;
+            if (g_catalogBuilt && !ModernInfo()) return;
             EnsureTablesResolved();
             if (!g_itemTableGlobal)
             {
@@ -6515,26 +7330,49 @@ namespace trinity::game
                 }
                 return;
             }
-            uint32_t count = 0;
-            if (!Read32(table + kOff_ItemTable_Count, &count) || !count || count > 65536)
+            InfoTableView view{};
+            if (!ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) || view.count == 0 || view.count > 65536)
             {
                 if (g_catalogDiagState != 3)
                 {
-                    LOG_WARN("inventory: catalog wait - table=%p has invalid row count %u at +0x%llX.",
-                             reinterpret_cast<void*>(table), static_cast<unsigned>(count),
-                             static_cast<unsigned long long>(kOff_ItemTable_Count));
+                    LOG_WARN("inventory: catalog wait - table=%p has no valid resident-row view.",
+                             reinterpret_cast<void*>(table));
                     g_catalogDiagState = 3;
                 }
                 return;
             }
-            LOG("inventory: catalog table ready - global=%p table=%p rows=%u.",
-                reinterpret_cast<void*>(g_itemTableGlobal), reinterpret_cast<void*>(table),
-                static_cast<unsigned>(count));
-            g_catalogBuilt = true;
-
-            uint32_t named = 0;
-            for (uint32_t row = 0; row < count; ++row)
+            if (ModernInfo())
             {
+                char probe[1]{};
+                const bool namesReady = ModernItemKey(0, probe, sizeof(probe));
+                const uint64_t epoch = g_authoredItemEpoch.load(std::memory_order_acquire);
+                const uintptr_t world = Player::GetControlledOwner();
+                const bool current = g_catalogNamesReady == namesReady && g_catalogKeyEpoch == epoch && g_catalogWorld == world &&
+                    g_catalogTable == table && g_catalogRows == view.rows && g_catalogRowCount == view.count;
+                if (g_catalogBuilt && current) return;
+                if (!current)
+                {
+                    g_catalog.clear();
+                    g_catalogNextRow = 0;
+                    g_catalogBuilt = false;
+                }
+                g_catalogNamesReady = namesReady;
+                g_catalogKeyEpoch = epoch; g_catalogWorld = world;
+                g_catalogTable = table; g_catalogRows = view.rows; g_catalogRowCount = view.count;
+            }
+            const uint32_t count = view.count;
+            const ULONGLONG now = GetTickCount64();
+            if (ModernInfo() && g_catalogNextRow && now - g_catalogLastSlice < 16) return;
+            g_catalogLastSlice = now;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+            uint32_t named = 0;
+            for (uint32_t row = g_catalogNextRow; row < count; ++row)
+            {
+                if (ModernInfo() && row != g_catalogNextRow && std::chrono::steady_clock::now() >= deadline)
+                {
+                    g_catalogNextRow = row;
+                    return;
+                }
                 const uint16_t tid = static_cast<uint16_t>(row);
                 if (tid == kInvSlot_EmptyType || tid == 0) continue;
                 uintptr_t def = 0;
@@ -6560,31 +7398,25 @@ namespace trinity::game
                 const char* catName = GetItemCategoryLabel(it);
                 Group* g = nullptr;
                 for (auto& cand : g_catalog)
-                    if (_stricmp(cand.label, catName) == 0) { g = &cand; break; }
+                    if (SameGroup(cand, it, catName)) { g = &cand; break; }
                 if (!g)
                 {
                     Group ng{};
-                    ng.cat = it.cat;
-                    snprintf(ng.label, sizeof(ng.label), "%s", catName);
-                    ng.tab[0] = 0;
-                    uint16_t order = 9999;
-                    GetCategoryInfoByName(catName, &order, ng.icon, sizeof(ng.icon));
-                    ng.cat.order = order;
+                    DescribeGroup(ng, it, catName);
                     g_catalog.push_back(std::move(ng));
                     g = &g_catalog.back();
                 }
                 g->items.push_back(it);
             }
+            g_catalogNextRow = count;
+            g_catalogBuilt = true;
 
             for (auto& g : g_catalog)
                 std::sort(g.items.begin(), g.items.end(), [](const Item& a, const Item& b) {
                     return _stricmp(a.name, b.name) < 0;
                 });
             // Category info / game tab order
-            std::sort(g_catalog.begin(), g_catalog.end(), [](const Group& a, const Group& b) {
-                if (a.cat.order != b.cat.order) return a.cat.order < b.cat.order;
-                return _stricmp(a.label, b.label) < 0;
-            });
+            std::sort(g_catalog.begin(), g_catalog.end(), GroupBefore);
             LOG("inventory: catalog built - named=%u groups=%u.",
                 static_cast<unsigned>(named), static_cast<unsigned>(g_catalog.size()));
         }
@@ -6592,20 +7424,20 @@ namespace trinity::game
         Group* CatGroupAt(int cat)
         {
             BuildCatalog();
-            return (cat >= 0 && cat < static_cast<int>(g_catalog.size())) ? &g_catalog[cat] : nullptr;
+            return (g_catalogBuilt && cat >= 0 && cat < static_cast<int>(g_catalog.size())) ? &g_catalog[cat] : nullptr;
         }
     }
 
     bool Inventory::CatalogReady()
     {
         BuildCatalog();
-        return !g_catalog.empty();
+        return g_catalogBuilt && !g_catalog.empty();
     }
 
     int Inventory::CatalogCategoryCount()
     {
         BuildCatalog();
-        return static_cast<int>(g_catalog.size());
+        return g_catalogBuilt ? static_cast<int>(g_catalog.size()) : 0;
     }
 
     const char* Inventory::CatalogCategoryName(int cat)
@@ -6650,6 +7482,19 @@ namespace trinity::game
     uint16_t Inventory::FindTypeIdByKey(const char* key)
     {
         if (!key || !key[0]) return 0;
+        if (ModernInfo())
+        {
+            EnsureTablesResolved();
+            uint32_t actualKey = 0, residentKey = 0;
+            const uintptr_t world = Player::GetControlledOwner();
+            uint16_t row = UINT16_MAX;
+            uintptr_t table = 0, def = 0;
+            if (!ResolveAuthoredInfoKey(InfoKeyTable::Item, key, actualKey) ||
+                !ReadPtr(g_itemTableGlobal, &table) || !ResolveInfoRowByKey(table, actualKey, row) ||
+                !row || !DefForRow(g_itemTableGlobal, row, &def) || !Read32(def, &residentKey) ||
+                residentKey != actualKey || world != Player::GetControlledOwner()) return 0;
+            return row;
+        }
         BuildCatalog();
         for (const auto& g : g_catalog)
         {
@@ -6665,9 +7510,10 @@ namespace trinity::game
             uintptr_t table = 0;
             if (ReadPtr(g_itemTableGlobal, &table) && table >= kMinPointer)
             {
-                uint32_t count = 0;
-                if (Read32(table + kOff_ItemTable_Count, &count) && count > 0 && count <= 65536)
+                InfoTableView view{};
+                if (ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) && view.count > 0 && view.count <= 65536)
                 {
+                    const uint32_t count = view.count;
                     char rowKey[64]{};
                     for (uint32_t row = 0; row < count; ++row)
                     {
@@ -6738,6 +7584,7 @@ namespace trinity::game
     // 1. Direct Silver Setter (Sets exact silver balance in bag + server container)
     bool Inventory::SetDirectSilver(int64_t silverAmount)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (silverAmount < 0) silverAmount = 0;
         const int64_t copperAmount = silverAmount * 100;
         RefreshImpl(true);
@@ -6762,7 +7609,7 @@ namespace trinity::game
         if (DefForRow(g_itemTableGlobal, moneyTid, &moneyDef))
         {
             Write64(moneyDef + kOff_ItemDef_MaxStackCount, 999999999999ULL);
-            Write8(moneyDef + kOff_ItemDef_ApplyMaxStackCap, 0);
+            Write8(moneyDef + ItemCapOffset(), 0);
         }
 
         bool written = false;
@@ -6892,6 +7739,7 @@ namespace trinity::game
     // 2. Direct Silver Adder (Adds silver amount to existing balance)
     bool Inventory::AddDirectSilver(int64_t silverAmount)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (silverAmount <= 0) return false;
         const int64_t copperAmount = silverAmount * 100;
         RefreshImpl(true);
@@ -6920,6 +7768,7 @@ namespace trinity::game
     // 3. Spawns Full Silver Pouches (Silver_Pack)
     bool Inventory::SpawnSilverPouches(int64_t count)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (count <= 0) return false;
         uint16_t tid = FindTypeIdByKey("Silver_Pack");
         if (!tid)
@@ -6933,6 +7782,7 @@ namespace trinity::game
     // 4. Liquidates all Full Silver Pouches in bag directly into Silver Coins
     bool Inventory::CashInAllSilverPouches(int64_t* outSilverAdded)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (outSilverAdded) *outSilverAdded = 0;
         RefreshImpl(true);
 
@@ -7025,6 +7875,7 @@ namespace trinity::game
     // 5. Adds Camp Provisions & Supplies (Camp Money, Food, Weaponry)
     bool Inventory::AddCampCurrency(int64_t amount)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (amount <= 0) return false;
         
         // Instead of AddItem which fails to update the Camp Container, we boost the getter!
@@ -7045,6 +7896,7 @@ namespace trinity::game
 
     int Inventory::ConsolidateMoney()
     {
+        if (!InventoryWritesAllowed()) return 0;
         RefreshImpl(true);
         const uint16_t moneyTid = FindTypeIdByKey("Money_Copper");
 
@@ -7179,6 +8031,7 @@ namespace trinity::game
 
     int Inventory::ConsolidateAllItems()
     {
+        if (!InventoryWritesAllowed()) return 0;
         int moneyCleaned = ConsolidateMoney();
         RefreshImpl(true);
         int duplicateSlotsFound = moneyCleaned;
@@ -7276,6 +8129,7 @@ namespace trinity::game
 
     bool Inventory::AddItem(uint16_t typeId, int64_t qty)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (qty < 1) return false;
         if (typeId == kInvSlot_EmptyType || typeId == 0) return false;
         uintptr_t def = 0;
@@ -7295,6 +8149,7 @@ namespace trinity::game
 
     bool Inventory::AddItemsBulk(const uint16_t* typeIds, int count, int64_t qtyEach)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (!typeIds || count <= 0 || qtyEach < 1) return false;
         if (g_bulkActive.load(std::memory_order_acquire)) return false; // one bulk at a time
 
@@ -7337,6 +8192,7 @@ namespace trinity::game
 
     bool Inventory::RemoveItem(int st, int cat, int idx)
     {
+        if (!InventoryWritesAllowed()) return false;
         Item* ip = ItemAt(st, cat, idx);
         if (!ip) return false;
         Item& it = *ip;
@@ -7562,6 +8418,7 @@ namespace trinity::game
 
     bool Inventory::RestoreLostItem(int index)
     {
+        if (!InventoryWritesAllowed()) return false;
         LoadLostItems();
         LostItemRecord rec{};
         {
@@ -7576,6 +8433,7 @@ namespace trinity::game
 
     int Inventory::RestoreAllLostItems()
     {
+        if (!InventoryWritesAllowed()) return 0;
         LoadLostItems();
         std::vector<uint16_t> batchTypes;
         {
@@ -7652,6 +8510,7 @@ namespace trinity::game
 
     int Inventory::RestoreCategoryMissing(const char* const* itemKeys, int count)
     {
+        if (!InventoryWritesAllowed()) return 0;
         if (!Player::Ready() || !itemKeys || count <= 0) return 0;
         RefreshImpl(false);
 
@@ -7691,7 +8550,7 @@ namespace trinity::game
             {
                 for (const auto& it : group.items)
                 {
-                    if (it.key && strncmp(it.key, "Sealed_Abyss_Artifact_", 22) == 0)
+                    if (it.key && _strnicmp(it.key, "Sealed_Abyss_Artifact_", 22) == 0)
                     {
                         int num = atoi(it.key + 22);
                         if (num >= 1 && num <= 150)
@@ -7711,6 +8570,7 @@ namespace trinity::game
 
     int Inventory::AddMissingSealedArtifacts(int targetTotal)
     {
+        if (!InventoryWritesAllowed()) return 0;
         if (targetTotal < 1) targetTotal = 1;
         if (targetTotal > 150) targetTotal = 150;
 
@@ -7742,6 +8602,7 @@ namespace trinity::game
 
     int Inventory::CleanDuplicateSealedArtifacts()
     {
+        if (!InventoryWritesAllowed()) return 0;
         RefreshImpl(true);
         bool seen[151]{};
         int removed = 0;
@@ -7753,7 +8614,7 @@ namespace trinity::game
                 for (int i = static_cast<int>(g_storages[s].groups[g].items.size()) - 1; i >= 0; --i)
                 {
                     const auto& it = g_storages[s].groups[g].items[i];
-                    if (it.key && strncmp(it.key, "Sealed_Abyss_Artifact_", 22) == 0)
+                    if (it.key && _strnicmp(it.key, "Sealed_Abyss_Artifact_", 22) == 0)
                     {
                         int num = atoi(it.key + 22);
                         if (num >= 1 && num <= 150)
@@ -7795,6 +8656,14 @@ namespace trinity::game
         return FindSlotByInstanceHelper(holder, targetInstId);
     }
 
+    static void ApplyInventorySlotInRealm(uintptr_t slot, Inventory::SlotApplyFn fn, void* userData, uint8_t realm)
+    {
+        Inventory::RealmState previous{};
+        if (!Inventory::SwitchRealm(realm, previous)) return;
+        __try { fn(slot, userData); }
+        __finally { Inventory::RestoreRealm(previous); }
+    }
+
     int Inventory::FindAndApplyAllHolders(int64_t targetInstId, SlotApplyFn fn, void* userData, uint16_t targetTypeId)
     {
         // A type match cannot authorize overwriting every copy of an item.
@@ -7804,7 +8673,7 @@ namespace trinity::game
         uintptr_t visitedHolders[128] = {};
         int visitedCount = 0;
 
-        auto applyHolder = [&](uintptr_t h) -> int {
+        auto applyHolder = [&](uintptr_t h, uint8_t realm) -> int {
             if (h < kMinPointer || !HolderLooksValid(h)) return 0;
             for (int v = 0; v < visitedCount; ++v)
                 if (visitedHolders[v] == h) return 0;
@@ -7841,7 +8710,7 @@ namespace trinity::game
                                              (targetTypeId == 0 || tid == targetTypeId);
                         if (isMatch)
                         {
-                            fn(slot, userData);
+                            ApplyInventorySlotInRealm(slot, fn, userData, realm);
                             matchedInHolder++;
                         }
                     }
@@ -7855,8 +8724,8 @@ namespace trinity::game
         __try
         {
             // 1. Current Client Holder & Server Holder
-            matched += applyHolder(CurrentHolder());
-            matched += applyHolder(ServerHolder());
+            matched += applyHolder(CurrentHolder(), 0);
+            matched += applyHolder(ServerHolder(), 1);
 
             // Never scan arbitrary subcomponent fields or historical captures
             // for write targets: pointer-bearing engine arrays can look like slots.
@@ -7882,6 +8751,8 @@ namespace trinity::game
 
     bool Inventory::SetNoBounty(bool enable)
     {
+        if (!InventoryWritesAllowed()) return false;
+        if (core::GetGameVersion().revision == 4014) return TickBounty4014(enable);
         // Gating safety: Do NOT modify table definitions during startup / main menu.
         // Wait until player is loaded into world so entity combat flags are not corrupted.
         if (!Player::Ready() && enable)
@@ -7892,7 +8763,6 @@ namespace trinity::game
         static int s_activeState = -1;
         const int targetState = enable ? 1 : 0;
         if (s_activeState == targetState) return true;
-        s_activeState = targetState;
 
         EnsureTablesResolved();
 
@@ -7915,7 +8785,8 @@ namespace trinity::game
             uintptr_t table = 0;
             if (ReadPtr(s_wantedGlobal, &table) && table >= kMinPointer)
             {
-                if (Read32(table + kOff_ItemTable_Count, &wantedCount) && wantedCount > 0 && wantedCount <= kWantedRows_Max)
+                InfoTableView view{};
+                if (ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014) && (wantedCount = view.count) > 0 && wantedCount <= kWantedRows_Max)
                 {
                     static std::vector<int64_t> s_origPrice;
                     static std::vector<char>    s_wantedCaptured;
@@ -7951,9 +8822,14 @@ namespace trinity::game
             }
         }
 
-        LOG_OK("world: No Bounty %s - price zeroed on %d/%u wanted row(s).",
-               enable ? "applied" : "reverted", changed, wantedCount);
-        return changed > 0;
+        if (changed > 0)
+        {
+            s_activeState = targetState;
+            LOG_OK("world: legacy No Bounty %s - changed %d/%u wanted definition(s).",
+                   enable ? "applied" : "reverted", changed, wantedCount);
+            return true;
+        }
+        return false;
     }
 
     uintptr_t Inventory::FindTableGlobal(const char* name, bool indirect)
@@ -7963,6 +8839,7 @@ namespace trinity::game
 
     bool Inventory::UnlockAllBagSockets(int maxSock, int* modifiedCount)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (modifiedCount) *modifiedCount = 0;
         if (maxSock < 0 || maxSock > kSocket_Max || !Player::Ready() || IsTransactionActive()) return false;
         int count = 0;
@@ -8076,6 +8953,7 @@ namespace trinity::game
 
     bool Inventory::RefineAllBagEquipment(int level, int* modifiedCount)
     {
+        if (!InventoryWritesAllowed()) return false;
         if (modifiedCount) *modifiedCount = 0;
         if (level < 0 || level > kRefine_Max || !Player::Ready() || IsTransactionActive()) return false;
         int count = 0;

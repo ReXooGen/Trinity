@@ -16,7 +16,7 @@ namespace trinity::ui
     {
         None = 0,
         // Tab categories
-        TabPlayer, TabTravel, TabItems, TabWorld, TabSystem,
+        TabPlayer, TabDlc, TabTravel, TabItems, TabWorld, TabSystem,
         // Keyboard prompts
         KeyNav, KeyUp, KeyDown, KeyLeft, KeyRight,
         KeyEnter, KeyBackspace, KeyEsc, KeyTab, KeyDel, KeyQ, KeyE,

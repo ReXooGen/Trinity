@@ -7,6 +7,7 @@
 #include "build_timestamp.h"
 #include "localization.h"
 #include "version_detect.h"
+#include "../gui/menu.h"
 #include "../hooks/dx12_hook.h"
 #include "../game/player.h"
 #include "../game/teleport.h"
@@ -38,7 +39,9 @@ namespace trinity
 
         // Restore last session's feature settings (Trinity.ini) before the
         // feature hooks install, so restored toggles apply from frame one.
-        Settings::Load();
+        wchar_t modulePath[MAX_PATH];
+        const DWORD length = GetModuleFileNameW(module, modulePath, MAX_PATH);
+        Settings::Load(length && length < MAX_PATH ? modulePath : nullptr);
 
         if (MH_Initialize() != MH_OK)
         {
@@ -55,19 +58,28 @@ namespace trinity
 
         // Gameplay features. Non-fatal: if a signature ever fails to resolve
         // the overlay still runs, the feature is just disabled and logged.
-        game::Player::Install();    // God Mode / Infinite Stamina
-        game::Teleport::Install();  // Live position tracking / Fast Travel
-        game::Inventory::Install(); // Item browser / quantity editor
-        game::World::Install();     // Game Speed / Time of Day (Freeze, Advance)
-        game::Dye::Install();       // Armor dye / material / repair look
-        game::Equipment::Install(); // Abyss-gear socket editor
-        game::Friendly::Install();  // Trust Multiplier (gift/feed/tame)
+        if (core::GetGameVersion().isSupported)
+        {
+            game::Player::Install();    // God Mode / Infinite Stamina
+            game::Teleport::Install();  // Live position tracking / Fast Travel
+            game::Inventory::Install(); // Item browser / quantity editor
+            game::World::Install();     // Game Speed / Time of Day (Freeze, Advance)
+            game::Dye::Install();       // Armor dye / material / repair look
+            game::Equipment::Install(); // Abyss-gear socket editor
+            game::Friendly::Install();  // Trust Multiplier (gift/feed/tame)
 #if defined(TRINITY_EXTENDED)
-        game::DLC::Install();
+            game::DLC::Install();
 #endif
+        }
+        else
+        {
+            LOG_WARN("Gameplay hooks disabled for an unverified PE revision; overlay remains available.");
+        }
 
         m_initialized = true;
-        LOG_OK("Ready - INSERT (or LB + DOWN on controller) toggles the menu in-game.");
+        const auto& st = State::Get();
+        LOG_OK("Ready - menu keyboard: %s (VK %d); controller: %s (mask %u).",
+               gui::KeyName(st.openKeyVk), st.openKeyVk, gui::PadMaskName(st.openPadMask), st.openPadMask);
     }
 
     void Mod::Shutdown()

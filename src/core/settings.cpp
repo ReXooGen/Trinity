@@ -5,9 +5,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <cerrno>
+#include <type_traits>
 
 #include "logger.h"
-#include "mod.h"
 #include "state.h"
 #include "localization.h"
 
@@ -17,21 +19,47 @@ namespace trinity
     // settings.h - only that process may write Trinity.ini.
     static bool g_owner = false;
 
-    // Trinity.ini lives next to Trinity.asi so the whole install stays one
-    // folder that can be copied or deleted as a unit. `suffix` appends to the
-    // file name for the temp file Save() writes through.
-    static bool IniPath(char* buf, size_t cap, const char* suffix = "")
+    namespace fs = std::filesystem;
+    // Empty until Load has read the whole file or established a first run.
+    // Save must use that same path, even when the ASI moved on update.
+    static fs::path g_iniPath;
+    static bool g_replaceExisting = false;
+
+    static fs::path IniPath(const fs::path& module, bool& exists)
     {
-        const DWORD n = GetModuleFileNameA(Mod::Get().Module(), buf, static_cast<DWORD>(cap));
-        if (n == 0 || n >= cap)
-            return false;
+        const auto dir = module.parent_path();
+        const auto local = dir / L"Trinity.ini";
+        std::error_code ec;
+        exists = fs::exists(local, ec);
+        if (ec) return {};
+        if (exists) return local;
 
-        char* slash = strrchr(buf, '\\');
-        if (!slash)
-            return false;
+        // The two install locations used by Build_Trinity.ps1 are siblings.
+        const auto folder = dir.filename();
+        const bool inBin = !_wcsicmp(folder.c_str(), L"bin64");
+        if (!inBin && _wcsicmp(folder.c_str(), L"mods")) return local;
+        const auto other = dir.parent_path() / (inBin ? L"mods" : L"bin64") / L"Trinity.ini";
+        exists = fs::exists(other, ec);
+        if (ec) return {};
+        return exists ? other : local;
+    }
 
-        const size_t left = cap - static_cast<size_t>(slash + 1 - buf);
-        return snprintf(slash + 1, left, "Trinity.ini%s", suffix) < static_cast<int>(left);
+    // A malformed value must not be interpreted as an intentional unbind (0).
+    template<typename T>
+    static bool ReadBind(const char* value, T& field)
+    {
+        value += strspn(value, " \t");
+        if (*value == '-') return false;
+        char* end = nullptr;
+        errno = 0;
+        // Virtual keys were decimal; pad masks also accept the legacy base prefixes.
+        const unsigned long parsed = strtoul(value, &end, std::is_same_v<T, int> ? 10 : 0);
+        constexpr unsigned int limit = std::is_same_v<T, int> ? 0xFFu : (0xFFFFu | kPadLTrigger | kPadRTrigger);
+        if (end == value || errno == ERANGE || parsed > limit) return false;
+        end += strspn(end, " \t\r\n");
+        if (*end && *end != ';' && *end != '#') return false;
+        field = static_cast<T>(parsed);
+        return true;
     }
 
     static float ClampF(float v, float lo, float hi)
@@ -44,56 +72,75 @@ namespace trinity
         return v < lo ? lo : v > hi ? hi : v;
     }
 
-    void Settings::Load()
+    void Settings::Load(const wchar_t* modulePath)
     {
-        char path[MAX_PATH];
-        if (!IniPath(path, sizeof(path)))
+        g_iniPath.clear();
+        g_replaceExisting = false;
+        if (!modulePath) return;
+        const auto path = IniPath(modulePath, g_replaceExisting);
+        if (path.empty())
+        {
+            LOG_WARN("Could not locate Trinity.ini - saving disabled for this session.");
             return;
-
-        FILE* f = fopen(path, "r");
+        }
+        if (!g_replaceExisting)
+        {
+            g_iniPath = path;
+            return;
+        }
+        FILE* f = _wfopen(path.c_str(), L"r");
         if (!f)
-            return; // first run - nothing saved yet
+        {
+            LOG_WARN("Could not read %ls - saving disabled for this session.", path.c_str());
+            return;
+        }
 
         // Parse onto a default-constructed State so missing/garbled keys keep
         // their defaults, then apply in one step below.
         State vals;
         char  line[128];
+        bool validBinds = true;
+        bool hasSettings = false;
         while (fgets(line, sizeof(line), f))
         {
-            char* eq = strchr(line, '=');
-            if (!eq)
-                continue;
-            *eq = 0;
             const char* key = line;
+            if (!strncmp(key, "\xEF\xBB\xBF", 3)) key += 3;
+            key += strspn(key, " \t");
+            if (*key == ';' || *key == '#') continue;
+            char* eq = strchr(line, '=');
+            if (!eq) continue;
             const char* val = eq + 1;
+            while (eq > key && (eq[-1] == ' ' || eq[-1] == '\t')) --eq;
+            *eq = 0;
+            hasSettings = true;
 
-            if      (!strcmp(key, "openKeyVk"))            vals.openKeyVk           = atoi(val);
-            else if (!strcmp(key, "openPadMask"))          vals.openPadMask         = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "flyUpKeyVk"))           vals.flyUpKeyVk          = atoi(val);
-            else if (!strcmp(key, "flyDownKeyVk"))         vals.flyDownKeyVk        = atoi(val);
-            else if (!strcmp(key, "flyUpPadMask"))         vals.flyUpPadMask        = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "flyDownPadMask"))       vals.flyDownPadMask      = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "markerTeleportKeyVk"))  vals.markerTeleportKeyVk = atoi(val);
-            else if (!strcmp(key, "markerTeleportPadMask"))vals.markerTeleportPadMask= static_cast<unsigned int>(strtoul(val, nullptr, 0));
+            if      (!strcmp(key, "openKeyVk"))           validBinds &= ReadBind(val, vals.openKeyVk);
+            else if (!strcmp(key, "openPadMask"))         validBinds &= ReadBind(val, vals.openPadMask);
+            else if (!strcmp(key, "flyUpKeyVk"))          validBinds &= ReadBind(val, vals.flyUpKeyVk);
+            else if (!strcmp(key, "flyDownKeyVk"))        validBinds &= ReadBind(val, vals.flyDownKeyVk);
+            else if (!strcmp(key, "flyUpPadMask"))        validBinds &= ReadBind(val, vals.flyUpPadMask);
+            else if (!strcmp(key, "flyDownPadMask"))      validBinds &= ReadBind(val, vals.flyDownPadMask);
+            else if (!strcmp(key, "markerTeleportKeyVk")) validBinds &= ReadBind(val, vals.markerTeleportKeyVk);
+            else if (!strcmp(key, "markerTeleportPadMask")) validBinds &= ReadBind(val, vals.markerTeleportPadMask);
             else if (!strcmp(key, "markerFallbackHeight")) vals.markerFallbackHeight = strtof(val, nullptr);
-            else if (!strcmp(key, "navSelectPadMask"))    vals.navSelectPadMask    = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navBackPadMask"))      vals.navBackPadMask      = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navClearPadMask"))     vals.navClearPadMask     = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navPrevTabPadMask"))   vals.navPrevTabPadMask   = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navNextTabPadMask"))   vals.navNextTabPadMask   = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navUpPadMask"))        vals.navUpPadMask        = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navDownPadMask"))      vals.navDownPadMask      = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navLeftPadMask"))      vals.navLeftPadMask      = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navRightPadMask"))     vals.navRightPadMask     = static_cast<unsigned int>(strtoul(val, nullptr, 0));
-            else if (!strcmp(key, "navSelectKeyVk"))      vals.navSelectKeyVk      = atoi(val);
-            else if (!strcmp(key, "navBackKeyVk"))        vals.navBackKeyVk        = atoi(val);
-            else if (!strcmp(key, "navClearKeyVk"))       vals.navClearKeyVk       = atoi(val);
-            else if (!strcmp(key, "navPrevTabKeyVk"))     vals.navPrevTabKeyVk     = atoi(val);
-            else if (!strcmp(key, "navNextTabKeyVk"))     vals.navNextTabKeyVk     = atoi(val);
-            else if (!strcmp(key, "navUpKeyVk"))          vals.navUpKeyVk          = atoi(val);
-            else if (!strcmp(key, "navDownKeyVk"))        vals.navDownKeyVk        = atoi(val);
-            else if (!strcmp(key, "navLeftKeyVk"))        vals.navLeftKeyVk        = atoi(val);
-            else if (!strcmp(key, "navRightKeyVk"))       vals.navRightKeyVk       = atoi(val);
+            else if (!strcmp(key, "navSelectPadMask"))    validBinds &= ReadBind(val, vals.navSelectPadMask);
+            else if (!strcmp(key, "navBackPadMask"))      validBinds &= ReadBind(val, vals.navBackPadMask);
+            else if (!strcmp(key, "navClearPadMask"))     validBinds &= ReadBind(val, vals.navClearPadMask);
+            else if (!strcmp(key, "navPrevTabPadMask"))   validBinds &= ReadBind(val, vals.navPrevTabPadMask);
+            else if (!strcmp(key, "navNextTabPadMask"))   validBinds &= ReadBind(val, vals.navNextTabPadMask);
+            else if (!strcmp(key, "navUpPadMask"))        validBinds &= ReadBind(val, vals.navUpPadMask);
+            else if (!strcmp(key, "navDownPadMask"))      validBinds &= ReadBind(val, vals.navDownPadMask);
+            else if (!strcmp(key, "navLeftPadMask"))      validBinds &= ReadBind(val, vals.navLeftPadMask);
+            else if (!strcmp(key, "navRightPadMask"))     validBinds &= ReadBind(val, vals.navRightPadMask);
+            else if (!strcmp(key, "navSelectKeyVk"))      validBinds &= ReadBind(val, vals.navSelectKeyVk);
+            else if (!strcmp(key, "navBackKeyVk"))        validBinds &= ReadBind(val, vals.navBackKeyVk);
+            else if (!strcmp(key, "navClearKeyVk"))       validBinds &= ReadBind(val, vals.navClearKeyVk);
+            else if (!strcmp(key, "navPrevTabKeyVk"))     validBinds &= ReadBind(val, vals.navPrevTabKeyVk);
+            else if (!strcmp(key, "navNextTabKeyVk"))     validBinds &= ReadBind(val, vals.navNextTabKeyVk);
+            else if (!strcmp(key, "navUpKeyVk"))          validBinds &= ReadBind(val, vals.navUpKeyVk);
+            else if (!strcmp(key, "navDownKeyVk"))        validBinds &= ReadBind(val, vals.navDownKeyVk);
+            else if (!strcmp(key, "navLeftKeyVk"))        validBinds &= ReadBind(val, vals.navLeftKeyVk);
+            else if (!strcmp(key, "navRightKeyVk"))       validBinds &= ReadBind(val, vals.navRightKeyVk);
             else if (!strcmp(key, "autoSave"))            vals.autoSave            = atoi(val) != 0;
             else if (!strcmp(key, "godMode"))             vals.godMode             = atoi(val) != 0;
             else if (!strcmp(key, "oneHitKill"))           vals.oneHitKill           = atoi(val) != 0;
@@ -173,7 +220,7 @@ namespace trinity
             {
                 int idx = -1;
                 char field[32] = "";
-                if (sscanf(key, "loc_%[a-z]_%d", field, &idx) == 2 && idx >= 0 && idx < 500)
+                if (sscanf(key, "loc_%31[a-z]_%d", field, &idx) == 2 && idx >= 0 && idx < 500)
                 {
                     if (idx >= static_cast<int>(vals.savedLocations.size()))
                         vals.savedLocations.resize(idx + 1);
@@ -209,12 +256,21 @@ namespace trinity
                 }
             }
         }
-        fclose(f);
+        const bool readOk = !ferror(f) && feof(f);
+        if (fclose(f) != 0 || !readOk || !hasSettings)
+        {
+            LOG_WARN("Could not fully read %ls - saving disabled for this session.", path.c_str());
+            return;
+        }
+        if (validBinds)
+            g_iniPath = path;
+        else
+            LOG_WARN("Invalid keybind in %ls - saving disabled for this session.", path.c_str());
 
         State& st  = State::Get();
         st.autoSave      = vals.autoSave;
         st.fileLogging   = vals.fileLogging;
-        st.perfLogging   = vals.perfLogging;
+        st.perfLogging   = vals.perfLogging || GetEnvironmentVariableW(L"TRINITY_PERF", nullptr, 0) > 0;
         core::TickMetrics::SetEnabled(st.perfLogging);
         st.themeIndex    = vals.themeIndex;
         st.playstationIcons = vals.playstationIcons;
@@ -231,45 +287,37 @@ namespace trinity
                 st.savedLocations.push_back(loc);
         }
 
-        // Every key/pad bind persists regardless of Auto Save - a rebind you
-        // can't keep between sessions is a bug, not a "feature value". A garbled
-        // key falls back to the default; a 0 pad mask legitimately means "no
-        // controller bind", so it is honoured as-is (fly binds use 0 to mean
-        // "that direction disabled on the pad").
-        if (vals.openKeyVk > 0 && vals.openKeyVk <= 0xFF)
-            st.openKeyVk = vals.openKeyVk;
-        st.openPadMask = vals.openPadMask & 0xFFFF;
-        if (vals.flyUpKeyVk >= 0 && vals.flyUpKeyVk <= 0xFF)
-            st.flyUpKeyVk = vals.flyUpKeyVk;
-        if (vals.flyDownKeyVk >= 0 && vals.flyDownKeyVk <= 0xFF)
-            st.flyDownKeyVk = vals.flyDownKeyVk;
-        st.flyUpPadMask   = vals.flyUpPadMask   & 0x3FFFF;
-        st.flyDownPadMask = vals.flyDownPadMask & 0x3FFFF;
-        if (vals.markerTeleportKeyVk >= 0 && vals.markerTeleportKeyVk <= 0xFF)
-            st.markerTeleportKeyVk = vals.markerTeleportKeyVk;
-        st.markerTeleportPadMask = vals.markerTeleportPadMask & 0x3FFFF;
+        // Binds survive independently of feature Auto Save. Zero disables
+        // that device; the trigger bits are part of the stored combo.
+        st.openKeyVk = vals.openKeyVk;
+        st.openPadMask = vals.openPadMask;
+        st.flyUpKeyVk = vals.flyUpKeyVk;
+        st.flyDownKeyVk = vals.flyDownKeyVk;
+        st.flyUpPadMask = vals.flyUpPadMask;
+        st.flyDownPadMask = vals.flyDownPadMask;
+        st.markerTeleportKeyVk = vals.markerTeleportKeyVk;
+        st.markerTeleportPadMask = vals.markerTeleportPadMask;
         if (vals.markerFallbackHeight >= 50.0f && vals.markerFallbackHeight <= 5000.0f)
             st.markerFallbackHeight = vals.markerFallbackHeight;
 
-        st.navSelectPadMask   = vals.navSelectPadMask   & 0x3FFFF;
-        st.navBackPadMask     = vals.navBackPadMask     & 0x3FFFF;
-        st.navClearPadMask    = vals.navClearPadMask    & 0x3FFFF;
-        st.navPrevTabPadMask  = vals.navPrevTabPadMask  & 0x3FFFF;
-        st.navNextTabPadMask  = vals.navNextTabPadMask  & 0x3FFFF;
-        st.navUpPadMask       = vals.navUpPadMask       & 0x3FFFF;
-        st.navDownPadMask     = vals.navDownPadMask     & 0x3FFFF;
-        st.navLeftPadMask     = vals.navLeftPadMask     & 0x3FFFF;
-        st.navRightPadMask    = vals.navRightPadMask    & 0x3FFFF;
-
-        if (vals.navSelectKeyVk >= 0 && vals.navSelectKeyVk <= 0xFF)   st.navSelectKeyVk   = vals.navSelectKeyVk;
-        if (vals.navBackKeyVk >= 0 && vals.navBackKeyVk <= 0xFF)       st.navBackKeyVk     = vals.navBackKeyVk;
-        if (vals.navClearKeyVk >= 0 && vals.navClearKeyVk <= 0xFF)     st.navClearKeyVk    = vals.navClearKeyVk;
-        if (vals.navPrevTabKeyVk >= 0 && vals.navPrevTabKeyVk <= 0xFF) st.navPrevTabKeyVk  = vals.navPrevTabKeyVk;
-        if (vals.navNextTabKeyVk >= 0 && vals.navNextTabKeyVk <= 0xFF) st.navNextTabKeyVk  = vals.navNextTabKeyVk;
-        if (vals.navUpKeyVk >= 0 && vals.navUpKeyVk <= 0xFF)           st.navUpKeyVk       = vals.navUpKeyVk;
-        if (vals.navDownKeyVk >= 0 && vals.navDownKeyVk <= 0xFF)       st.navDownKeyVk     = vals.navDownKeyVk;
-        if (vals.navLeftKeyVk >= 0 && vals.navLeftKeyVk <= 0xFF)       st.navLeftKeyVk     = vals.navLeftKeyVk;
-        if (vals.navRightKeyVk >= 0 && vals.navRightKeyVk <= 0xFF)     st.navRightKeyVk    = vals.navRightKeyVk;
+        st.navSelectPadMask   = vals.navSelectPadMask;
+        st.navBackPadMask     = vals.navBackPadMask;
+        st.navClearPadMask    = vals.navClearPadMask;
+        st.navPrevTabPadMask  = vals.navPrevTabPadMask;
+        st.navNextTabPadMask  = vals.navNextTabPadMask;
+        st.navUpPadMask       = vals.navUpPadMask;
+        st.navDownPadMask     = vals.navDownPadMask;
+        st.navLeftPadMask     = vals.navLeftPadMask;
+        st.navRightPadMask    = vals.navRightPadMask;
+        st.navSelectKeyVk     = vals.navSelectKeyVk;
+        st.navBackKeyVk       = vals.navBackKeyVk;
+        st.navClearKeyVk      = vals.navClearKeyVk;
+        st.navPrevTabKeyVk    = vals.navPrevTabKeyVk;
+        st.navNextTabKeyVk    = vals.navNextTabKeyVk;
+        st.navUpKeyVk         = vals.navUpKeyVk;
+        st.navDownKeyVk       = vals.navDownKeyVk;
+        st.navLeftKeyVk       = vals.navLeftKeyVk;
+        st.navRightKeyVk      = vals.navRightKeyVk;
 
         if (!st.autoSave)
             return; // remembered the preference, but features start clean
@@ -328,26 +376,23 @@ namespace trinity
     void Settings::Save()
     {
         // Never let a process without a menu write its startup snapshot back.
-        if (!g_owner)
+        if (!g_owner || g_iniPath.empty())
             return;
 
-        char path[MAX_PATH];
-        char tmp[MAX_PATH];
-        if (!IniPath(path, sizeof(path)) || !IniPath(tmp, sizeof(tmp), ".tmp"))
-            return;
+        const auto tmp = g_iniPath.native() + L".tmp";
 
         // Write through a temp file and swap it in, so an interrupted save (the
         // shutdown one runs while the process is already tearing down) can never
         // leave a truncated Trinity.ini behind - the old file survives instead.
         const State& st = State::Get();
-        FILE* f = fopen(tmp, "w");
+        FILE* f = _wfopen(tmp.c_str(), L"wc"); // commit buffered data on flush
         if (!f)
         {
-            LOG_WARN("Could not write %s - feature settings not saved.", tmp);
+            LOG_WARN("Could not write %ls - settings not saved.", tmp.c_str());
             return;
         }
 
-        fprintf(f,
+        int written = fprintf(f,
                 "; Trinity feature settings - managed from the in-game SYSTEM tab.\n"
                 "; *KeyVk = Win32 virtual-key code; *PadMask = XInput button mask.\n"
                 "openKeyVk=%d\n"
@@ -529,26 +574,25 @@ namespace trinity
                 st.builtInFontIndex,
                 st.customFont);
 
-        for (size_t i = 0; i < st.savedLocations.size(); ++i)
+        for (size_t i = 0; written >= 0 && i < st.savedLocations.size(); ++i)
         {
             const auto& loc = st.savedLocations[i];
             if (loc.name[0] != '\0' || loc.x != 0.0f || loc.y != 0.0f || loc.z != 0.0f)
             {
-                fprintf(f, "loc_name_%zu=%s\nloc_x_%zu=%.3f\nloc_y_%zu=%.3f\nloc_z_%zu=%.3f\n",
-                        i, loc.name[0] ? loc.name : "Saved Spot", i, loc.x, i, loc.y, i, loc.z);
+                written = fprintf(f, "loc_name_%zu=%s\nloc_x_%zu=%.3f\nloc_y_%zu=%.3f\nloc_z_%zu=%.3f\n",
+                                  i, loc.name[0] ? loc.name : "Saved Spot", i, loc.x, i, loc.y, i, loc.z);
             }
         }
-        const bool ok = fflush(f) == 0;
-        fclose(f);
-
-        if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        const bool ok = written >= 0 && !ferror(f) && fflush(f) == 0;
+        // A first-run snapshot must not replace a file that appeared after Load.
+        const DWORD flags = MOVEFILE_WRITE_THROUGH | (g_replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0);
+        if (fclose(f) != 0 || !ok || !MoveFileExW(tmp.c_str(), g_iniPath.c_str(), flags))
         {
-            if (!CopyFileA(tmp, path, FALSE))
-            {
-                LOG_WARN("Could not update %s - feature settings not saved.", path);
-            }
-            DeleteFileA(tmp);
+            LOG_WARN("Could not update %ls - settings not saved.", g_iniPath.c_str());
+            DeleteFileW(tmp.c_str());
+            return;
         }
+        g_replaceExisting = true;
     }
 
     void Settings::ResetFeatures()

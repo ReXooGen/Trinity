@@ -35,12 +35,13 @@ namespace trinity::ui
         struct Rect { AtlasId atlas; int x, y, w, h; };
 
         // Pixel rects within each 1024x1024 atlas (see icon-pipeline notes).
-        const Rect kRects[static_cast<int>(Icon::Count)] = {
+        const Rect kRects[] = {
             /* None        */ { A_COMMON,   0,   0,   0,  0 },
             /* TabPlayer   */ { A_COMMON, 224, 622,  65, 85 },
+            /* TabDlc      */ { A_COMMON, 918, 488,  46, 56 }, // content package
             /* TabTravel   */ { A_COMMON,  18, 447,  65, 65 },
             /* TabItems    */ { A_COMMON, 123, 746,  60, 83 },
-            /* TabWorld    */ { A_COMMON, 621, 939,  24, 43 },
+            /* TabWorld    */ { A_COMMON, 315, 515,  84, 91 }, // native compass; old crop only caught a neighboring edge
             /* TabSystem   */ { A_COMMON,  13, 645,  79, 78 },
             /* KeyNav      */ { A_KBD,    256, 323,  62, 62 },
             /* KeyUp       */ { A_KBD,    420, 815,  62, 62 },
@@ -62,6 +63,7 @@ namespace trinity::ui
             /* PadRB       */ { A_PAD,    412, 747,  78, 61 },
             /* PadDpad     */ { A_PAD,    166,  84,  78, 78 },
         };
+        static_assert(IM_ARRAYSIZE(kRects) == static_cast<int>(Icon::Count));
 
         struct Atlas
         {
@@ -562,7 +564,8 @@ namespace trinity::ui
                 // not the game's data (it is how the BC1-rejected-as-BC3 bug
                 // surfaced: "failed to load" with no pak error to explain it).
                 std::vector<uint8_t> dds;
-                if (!game::pak::ReadFile(12, "ui/texture/icon", file, dds, /*optional=*/true))
+                if (!game::pak::ReadFile(12, "ui/texture/icon", file, dds, /*optional=*/true) &&
+                    !game::pak::ReadDlcIcon(file, dds))
                 {
                     // no icon for this item - nothing to report
                 }

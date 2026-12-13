@@ -2,15 +2,14 @@
 #include <cstdint>
 #include <cstring>
 #include "../mem/safe_memory.h"
+#include "info_keys.h"
 
 namespace trinity::game
 {
-    // TU 2.02 native DyeVisualSet 140917122..12E obtains CharacterInfo from
-    // owner+68 -> sub+20 -> status+30 (u16 row), NOT from worn item TypeIDs.
-    // Native getter 140383820 reads table+8 count and table+58 row pointers.
-    // Read resident data only: calling that getter can trigger lazy-load writes.
-    // TU 2.04 (PE rev >= 3400) moved the row's string key from def+8 to def+0.
-    inline int ReadNativeCharacterIdentity(uintptr_t owner, uintptr_t tableGlobal, uintptr_t keyOff = 8)
+    // Modern rows retain numeric keys; authored identity comes only from the
+    // native CharacterInfo name map, never equipment IDs or localized labels.
+    inline int ReadNativeCharacterIdentityWithProfile(uintptr_t owner, uintptr_t tableGlobal, uintptr_t keyOff,
+        bool modern, const InfoKeyRegistryProfile& profile, InfoKeyHashFn hash)
     {
         using namespace trinity::mem;
         uintptr_t sub = 0, status = 0, back = 0, table = 0, defs = 0;
@@ -22,8 +21,37 @@ namespace trinity::game
             !ReadPtr(sub + 0x20, &status) || !IsValidUserPtr(status) ||
             !ReadPtr(status + 8, &back) || back != owner ||
             !Read16(status + 0x30, &row) ||
-            !ReadPtr(tableGlobal, &table) || !IsValidUserPtr(table) ||
-            !Read32(table + 8, &count) || !count || count > 65536 || row >= count ||
+            !ReadPtr(tableGlobal, &table) || !IsValidUserPtr(table)) return -1;
+
+        if (modern)
+        {
+            InfoTableView view{};
+            uint32_t actualKey = 0;
+            if (keyOff != 0 || !ReadInfoTable(table, view, true) || view.count > 65536 ||
+                row >= view.count || !(def = view.Row(row)) || !Read32(def, &actualKey) || !actualKey) return -1;
+            constexpr const char* names[] = {"Kliff", "Damian", "Oongka"};
+            uint32_t namedKeys[3]{};
+            for (unsigned i = 0; i < 3; ++i)
+                if (!ResolveAuthoredInfoKey(profile, names[i], namedKeys[i], hash)) return -1;
+            if (namedKeys[0] == namedKeys[1] || namedKeys[0] == namedKeys[2] || namedKeys[1] == namedKeys[2]) return -1;
+            const int identity = actualKey == namedKeys[0] ? 0 : actualKey == namedKeys[1] ? 1 : actualKey == namedKeys[2] ? 2 : -1;
+            if (identity < 0) return -1;
+            uint32_t revalidated = 0;
+            if (!ResolveAuthoredInfoKey(profile, names[identity], revalidated, hash) || revalidated != actualKey) return -1;
+
+            uintptr_t current = 0; uint16_t currentRow = 0; uint32_t currentKey = 0;
+            InfoTableView currentView{};
+            if (!ReadPtr(owner + 0x68, &current) || current != sub ||
+                !ReadPtr(sub + 0x20, &current) || current != status ||
+                !ReadPtr(status + 8, &current) || current != owner ||
+                !Read16(status + 0x30, &currentRow) || currentRow != row ||
+                !ReadPtr(tableGlobal, &current) || current != table ||
+                !ReadInfoTable(table, currentView, true) || currentView.rows != view.rows || currentView.count != view.count ||
+                currentView.Row(row) != def || !Read32(def, &currentKey) || currentKey != actualKey) return -1;
+            return identity;
+        }
+
+        if (!Read32(table + 8, &count) || !count || count > 65536 || row >= count ||
             !ReadPtr(table + 0x58, &defs) || !IsValidUserPtr(defs) ||
             !ReadPtr(defs + uintptr_t{row} * 8, &def) || !IsValidUserPtr(def) ||
             !ReadPtr(def + keyOff, &textObject) || !IsValidUserPtr(textObject) ||
@@ -49,5 +77,12 @@ namespace trinity::game
             !ReadPtr(def + keyOff, &current) || current != textObject ||
             !ReadPtr(textObject, &current) || current != text) return -1;
         return identity;
+    }
+
+    inline int ReadNativeCharacterIdentity(uintptr_t owner, uintptr_t tableGlobal, uintptr_t keyOff = 8, bool modern = false)
+    {
+        if (!modern) return ReadNativeCharacterIdentityWithProfile(owner, tableGlobal, keyOff, false, {}, nullptr);
+        return ReadNativeCharacterIdentityWithProfile(owner, tableGlobal, keyOff, true,
+            info_keys_detail::Profile(InfoKeyTable::Character), info_keys_detail::NativeHash());
     }
 }

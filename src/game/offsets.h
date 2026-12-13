@@ -193,9 +193,12 @@ namespace trinity::game
     // guard event (enemy stagger + counter window); the evade site reads a
     // window byte from outWindows. Forcing return 1 + *outWindows=true promotes
     // a normal guard/dodge into a native perfect parry/evade with counters.
+    // Also unique on TU 2.07.01 @ 0x1409E1070. Stack frame grew by 0x40;
+    // retain the xmm9 save to distinguish the unrelated same-prologue function.
     inline constexpr const char* kSig_JustWindowEval =
-        
-        "48 8B C4 48 89 58 10 44 88 48 20 48 89 48 08 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 D8 FD FF FF 48 81 EC F0 02 00 00 C5 F8 29 70 B8";
+        "48 8B C4 48 89 58 10 44 88 48 20 48 89 48 08 55 56 57 41 54 41 55 41 56 41 57 "
+        "48 8D A8 ?? FD FF FF 48 81 EC ?? ?? 00 00 C5 F8 29 70 B8 "
+        "C5 F8 29 78 A8 C5 78 29 40 98 C5 78 29 48 88";
 
     // --- Just Core: Just Guard (Perfect Parry) & Just Evade (Perfect Dodge) ---
     // Evaluates timing windows for Perfect Parry (a4 != 0) and Perfect Dodge (a4 == 0).
@@ -687,6 +690,10 @@ namespace trinity::game
     inline constexpr const char* kSig_InvGetHolder =
         
         "40 53 48 83 EC 20 48 8B 41 68 48 8B D9 48 8B 50 20 0F B7 52 30";
+    // 4014: native GetHolder includes its CharacterInfo classification probe.
+    inline constexpr const char* kSig_InvGetHolder_TU207 =
+        "40 53 48 83 EC 20 48 8B 41 68 48 8B D9 48 8B 0D ?? ?? ?? ?? "
+        "48 8B 50 20 0F B7 52 30";
 
     // The engine's OWN slot-expansion setter (TU 2.00 IDB sub_1CE8190;
     // TU 2.02 rebuild @ 0x1420801E0 - it moved into the bucket-cluster region
@@ -762,6 +769,11 @@ namespace trinity::game
     inline constexpr const char* kSig_InvSlotArrayRealloc =
         "41 BC FE 01 00 00 41 69 CF C8 00 00 00 4C 03 20";
     inline constexpr uintptr_t kOff_InvSlotArrayRealloc_AnchorIn = 0x47;
+    // TU 2.07.01 native TrItemValue array allocator at entry 14054B790;
+    // function+47 = allocator TLS / C8 stride anchor, unique1 at 14054B7D7.
+    inline constexpr const char* kSig_InvSlotArrayRealloc_TU207 =
+        "41 BC 0E 02 00 00 41 69 CF C8 00 00 00 4C 03 20";
+    inline constexpr uintptr_t kOff_InvSlotArrayRealloc_TU207_AnchorIn = 0x47;
     // slot vector capacity (u32) lives right after the u16 size at +0x08.
     inline constexpr uintptr_t kOff_InvBucket_Capacity  = 0x0C; // u32
 
@@ -1058,12 +1070,126 @@ namespace trinity::game
     inline constexpr uintptr_t kOff_AddItemRecipe_Commit = 96;
     inline constexpr uintptr_t kOff_AddItemRecipe_Free   = 117;
     inline constexpr uintptr_t kOff_AddItemRecipe_Dtor   = 140;
+    // TU 2.07.01 / PE 4014 native item create recipe, unique1 at 142FA3A62.
+    inline constexpr const char* kSig_AddItemRecipe_TU207 =
+        "C6 44 24 40 01 C6 44 24 38 00 C6 44 24 30 00 48 8D 45 C8 48 89 44 24 28 "
+        "66 44 89 74 24 20 4C 8D 4D D8 4D 8B C4 48 8D 55 20 48 8B CB E8 ?? ?? ?? ?? "
+        "48 8B 75 C8 8B 45 D0 4C 69 F8 E0 00 00 00";
+    // PE 4014 item table root: native ItemInfo resolver consumer.
+    inline constexpr const char* kSig_ItemInfoGlobal_TU207 =
+        "49 83 79 10 00 0F 8E ?? ?? ?? ?? 8B D3 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+        "48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 66 83 79 58 FF";
+    inline constexpr uintptr_t kOff_ItemInfoGlobal_TU207_RipIn = 13;
+    // PE 4014 InventoryInfo table root: native slot expansion setter.
+    inline constexpr const char* kSig_InventoryInfoGlobal_TU207 =
+        "48 8B 0D ?? ?? ?? ?? 66 89 73 1A E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? "
+        "48 85 C0 48 8B 74 24 38 48 0F 45 C8 C7 07 00 00 00 00 0F B7 41 0E 66 03 43 1A";
+    // PE 4014 ItemGroupInfo resolver and stringinfo icon reader load their own roots.
+    inline constexpr const char* kSig_ItemGroupInfoGlobal_TU207 =
+        "8B D5 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 15 ?? ?? ?? ?? "
+        "48 85 C0 48 0F 45 D0 44 8B 42 50";
+    inline constexpr uintptr_t kOff_ItemGroupInfoGlobal_TU207_RipIn = 2;
+    inline constexpr const char* kSig_StringInfoGlobal_TU207 =
+        "41 0F B7 96 EA 00 00 00 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? "
+        "48 8B 0D ?? ?? ?? ?? 48 85 C0 48 0F 45 C8 39 19";
+    inline constexpr uintptr_t kOff_StringInfoGlobal_TU207_RipIn = 8;
+    inline constexpr const char* kSig_EquipBatch_TU207 =
+        "48 89 5C 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ?? ?? ?? ?? "
+        "B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 2B E0 4D 8B F8 4C 8B E2 48 8B F1 "
+        "4C 8B 71 08 48 8D 45 30 48 89 45 20 33 C9 89 4D 28 C7 45 2C 02 00 00 00 "
+        "48 8D 85 00 02 00 00 48 89 85 F0 01 00 00 89 8D F8 01 00 00 "
+        "C7 85 FC 01 00 00 14 00 00 00 49 8B 19";
+    inline constexpr const char* kSig_EquipEffectRefresh_TU207 =
+        "48 89 54 24 10 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ?? ?? ?? ?? "
+        "B8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 2B E0 4C 8B E2 4C 8B F9 48 8B 41 08 "
+        "48 8D 50 08 33 FF 48 85 C0 48 0F 44 D7 41 B0 01 48 8B 12 "
+        "48 8D 4C 24 60 E8 ?? ?? ?? ?? 90 49 8B 47 08 48 8B 50 68 48 8B 42 20 "
+        "0F B7 50 30";
 
+    // PE4014 COL-free equipment classes: exact constructor-written vtables.
+    // Resolve the LEA below, then require owner+68 -> component-set+38 backlink.
+    inline constexpr const char* kSig_EquipClientCtor_TU207 =
+        "48 8B CF E8 ?? ?? ?? ?? 90 48 8D 05 ?? ?? ?? ?? 48 89 07 "
+        "48 89 9F F8 01 00 00 48 89 9F 00 02 00 00 48 89 9F 08 02 00 00 "
+        "48 89 9F 10 02 00 00 C6 87 18 02 00 00 00";
+    inline constexpr const char* kSig_EquipServerCtor_TU207 =
+        "48 8B CF E8 ?? ?? ?? ?? 90 48 8D 05 ?? ?? ?? ?? 48 89 07 "
+        "48 89 9F F8 01 00 00 89 9F 00 02 00 00 48 C7 87 04 02 00 00 FF FF FF FF "
+        "48 89 9F 10 02 00 00 66 C7 87 18 02 00 00 00 00 "
+        "48 89 9F 20 02 00 00 48 89 9F 28 02 00 00 EB ??";
+    inline constexpr const char* kSig_EquipCommonCtor_TU207 =
+        "45 31 C9 4C 89 49 08 66 44 89 49 10 44 88 49 12 "
+        "48 8D 05 ?? ?? ?? ?? 48 89 01 B8 FF FF 00 00 66 89 41 28";
+    inline constexpr uintptr_t kOff_EquipClientCtor_TU207_Lea = 9;
+    inline constexpr uintptr_t kOff_EquipServerCtor_TU207_Lea = 9;
+    inline constexpr uintptr_t kOff_EquipCommonCtor_TU207_Lea = 16;
+
+    // PE4014 native name consumers resolve published authored-name registries.
+    inline constexpr const char* kSig_CharacterAuthoredKeyConsumer =
+        "48 8B 0E 48 89 4D 7F 33 C0 89 45 67 48 8D 55 67 E8 ?? ?? ?? ?? 84 C0 75 4A";
+    inline constexpr const char* kSig_ItemAuthoredKeyConsumer =
+        "48 8B 0D ?? ?? ?? ?? 48 8B 09 E8 ?? ?? ?? ?? 66 44 89 A5 70 02 00 00 "
+        "8B 95 78 02 00 00";
+    // Not unique: filter the decoded pointer/count roots against the typed registry.
+    inline constexpr const char* kSig_AuthoredKeyDescriptorUnregister =
+        "8B 05 ?? ?? ?? ?? 33 DB 85 C0 0F 84 7E 00 00 00 4C 8D 05 ?? ?? ?? ?? "
+        "48 8B 15 ?? ?? ?? ?? 90 8B F3";
+    // Filter by the base constructor's typed vtable AND registered callback.
+    // The derived constructor overwrites that temporary base vtable before publication.
+    inline constexpr const char* kSig_AuthoredKeyPublishedDescriptorCtor =
+        "48 89 4C 24 08 53 48 83 EC 20 48 89 CB E8 ?? ?? ?? ?? 90 "
+        "48 8D 05 ?? ?? ?? ?? 48 89 03 31 C9 48 89 8B 80 00 00 00";
+
+    // PE4014 native travel contracts, each proven unique over the full image.
+    inline constexpr const char* kSig_TravelToNode_TU207 =
+        "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 48 89 4C 24 08 "
+        "55 41 56 41 57 48 8D AC 24 60 FE FF FF 48 81 EC A0 02 00 00 "
+        "41 8B F9 45 8B F0 8B F2 33 DB 48 8D 55 C0 E8 ?? ?? ?? ??";
+    inline constexpr const char* kSig_SceneTableCall_TU207 =
+        "8B D6 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 15 ?? ?? ?? ?? "
+        "48 85 C0 48 0F 45 D0 4B 8D 0C 76 48 C1 E1 06 48 03 4A 50";
+    inline constexpr const char* kSig_LevelNameTableCall_TU207 =
+        "48 8B 0D ?? ?? ?? ?? 8B D3 E8 ?? ?? ?? ?? 48 8B 35 ?? ?? ?? ?? "
+        "48 85 C0 48 0F 45 F0";
+    inline constexpr const char* kSig_EngineStringHash_TU207 =
+        "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 8D 9A CD 1D BA DE "
+        "48 8B FA 44 8B CB 44 8B DB F6 C1 03 0F 85 ?? ?? ?? ??";
+    inline constexpr const char* kSig_NodeTransform_TU207 =
+        "48 81 EC 18 01 00 00 C5 FA 10 0D ?? ?? ?? ?? 4C 8B C9 4C 8B C2 "
+        "48 83 C1 70 E8 ?? ?? ?? ?? 84 C0 74 ?? C4 C1 7C 10 41 48 "
+        "C4 C1 7B 10 49 68";
+    inline constexpr uintptr_t kOff_SceneDesc_NodeCount_TU207 = 0x58;
+    inline constexpr uintptr_t kOff_SceneDesc_NodeArray_TU207 = 0x50;
+    inline constexpr uintptr_t kOff_SceneDesc_IsBlocked_TU207 = 0x08;
+    inline constexpr uintptr_t kOff_SceneDesc_UseTeleport_TU207 = 0x0C;
+    inline constexpr uintptr_t kNode_Stride_TU207 = 0xC0;
+    inline constexpr uintptr_t kOff_Node_AliasName_TU207 = 0x20;
+    inline constexpr uintptr_t kOff_Node_LevelName_TU207 = 0x18;
+    inline constexpr uintptr_t kOff_NodeTransform_Position_TU207 = 0x1C;
+    inline constexpr uintptr_t kOff_SceneTable_KeyBucketCount_TU207 = 0x58;
+    inline constexpr uintptr_t kOff_SceneTable_KeySize_TU207 = 0x5C;
+    inline constexpr uintptr_t kOff_SceneTable_KeyBuckets_TU207 = 0x68;
+    inline constexpr uintptr_t kOff_SceneTable_KeyEntries_TU207 = 0x70;
+    inline constexpr uintptr_t kOff_LvlEntry_Name_TU207 = 0x08;
+    inline constexpr uintptr_t kOff_LvlEntry_Box_TU207 = 0x10;
+    inline constexpr uintptr_t kOff_LvlEntry_IsSector_TU207 = 0x2C;
+
+    // Typed TU207 item recipe call offsets relative to its entry anchor.
+    inline constexpr uintptr_t kOff_AddItemRecipe207_Plan = 0x2C;
+    inline constexpr uintptr_t kOff_AddItemRecipe207_Commit = 0xEE;
+    inline constexpr uintptr_t kOff_AddItemRecipe207_Flag = 0xD7;
+    inline constexpr uintptr_t kOff_AddItemRecipe207_Bucket = 0x68;
+    inline constexpr uintptr_t kOff_AddItemRecipe207_Free = 0xAE;
+    inline constexpr uintptr_t kOff_AddItemRecipe207_Dtor = 0xC5;
     // TrItemValue ctor (TU 2.01 verified @ 0x14234F210): void f(itemVal, u16* typeId, i64 qty).
     // Self-contained - fills subtype/durability/flags/sub-lists from the item
     inline constexpr const char* kSig_TrItemValueCtor =
         
         "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 70 4C 8B FA 4C 8B F1 48 C7 01 FF FF FF FF 0F B7 02 66 89 41 08";
+    inline constexpr const char* kSig_TrItemValueCtor_TU207 =
+        "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 "
+        "48 8B EC 48 81 EC 80 00 00 00 4C 8B FA 4C 8B F1 48 C7 01 FF FF FF FF "
+        "0F B7 02 66 89 41 08";
 
     // Legacy (TU 1.14 - 1.18.02) TrItemValue ctor
     // OBSOLETE in TU 2.02.00 (0 hits in final scan; kept for reference).
@@ -1174,6 +1300,9 @@ namespace trinity::game
     // the matching allocator. A server thread has both set, so flip both.
     inline constexpr uintptr_t kTls_RealmGlobals_TU204 = 0x1EB; // u8
     inline constexpr uintptr_t kTls_RealmHeap_TU204    = 0x1FE; // u8
+    // TU 2.07.01 / PE 4014: both selectors move by 0x10 (native ctor/dispatcher).
+    inline constexpr uintptr_t kTls_RealmGlobals_TU207 = 0x1FB; // u8
+    inline constexpr uintptr_t kTls_RealmHeap_TU207    = 0x20E; // u8
     inline constexpr uintptr_t kTls_RealmFlag_TU201 = 509; // u8: 0 = client, 1 = server (TU 2.01+ PE rev >= 2760, 0x1FD)
     inline constexpr uintptr_t kTls_RealmFlag       = 498; // u8: 0 = client, 1 = server (TU 2.00 / legacy, 0x1F2)
 
@@ -1251,6 +1380,18 @@ namespace trinity::game
     inline constexpr uintptr_t kOff_InvDef_MaxSlots = 0x14; // u16 _maxSlotCount
     // _InventoryNameUIText is built by the SAME builder as ItemInfo._itemName
     // (IDB sub_FF6460), so the localised-name walk below reads it verbatim.
+    inline constexpr uintptr_t kOff_InvDef_DefaultSlots_TU207 = 0x0E;
+    inline constexpr uintptr_t kOff_InvDef_MaxSlots_TU207 = 0x12; // u16
+    inline constexpr uintptr_t kOff_ItemDef_DefaultStorage_TU207 = 0x248; // two u16 values
+    inline constexpr uintptr_t kOff_ItemDef_DefaultStorageSecondary_TU207 = 0x24A; // u16, not byte
+    inline constexpr uintptr_t kOff_ItemDef_ApplyMaxStackCap_TU207 = 0x32; // u8 bool
+    inline constexpr uintptr_t kOff_ItemDef_Tier_TU207 = 0x3A; // u8
+    inline constexpr uintptr_t kOff_ItemDef_Icons_TU207 = 0x110; // vector of 32-byte elements
+    inline constexpr uintptr_t kOff_ItemDef_Groups_TU207 = 0x1F8; // vector of u16 row indices
+    inline constexpr uintptr_t kOff_ItemDef_Cooltime_TU207 = 0x1E0; // optional pointer to three i64 values
+    inline constexpr uintptr_t kOff_ItemDef_RespawnTimeSeconds_TU207 = 0x228; // i64
+    inline constexpr uintptr_t kOff_GrpDef_Order_TU207 = 0x0E; // u16
+    inline constexpr uintptr_t kOff_GrpDef_Icon_TU207 = 0x10; // u16 row index
 
     // --- Item taxonomy: the inventory's REAL category tree -------------------
     // Every "*info" table row is built by a GENERATED deserializer whose
@@ -1351,6 +1492,21 @@ namespace trinity::game
     inline constexpr uintptr_t kOff_GrpDef_Icon    = 0x12; // u16 -> stringinfo row
     inline constexpr uint16_t  kIconPath_None      = 0xFFFF;
 
+    // PE4014 No Bounty: native forgiveness (payPrice=false), and the
+    // authority crime producer's pre-registration boolean. No static prices.
+    inline constexpr const char* kSig_BountyClear4014 =
+        "48 89 5C 24 18 48 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC E0 00 00 00 45 0F B6 F1 41 0F B7 F0";
+    inline constexpr const char* kSig_BountyClearCaller4014 =
+        "48 83 EC 38 48 8B 42 10 48 8D 54 24 48 45 0F B6 48 22 45 0F B7 40 20 48 8B 48 68 48 8B 89 20 01 00 00 E8 ?? ?? ?? ??";
+    inline constexpr const char* kSig_BountyServerType4014 =
+        "48 8D 05 ?? ?? ?? ?? 48 89 07 EB 03 48 8B FB 48 89 5D 58 48 8B C3 48 85 FF 48 0F 45 C7 48 89 45 58 4C 8D 4D 58 41 B8 24 00 00 00 48 8D 55 50 48 8B CE E8 ?? ?? ?? ??";
+    inline constexpr const char* kSig_BountyFaction4014 =
+        "80 79 18 02 0F B6 FA 48 8B D9 75 52 0F B7 51 28 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8B 05 ?? ?? ?? ?? 48 85 C0 8B 4B 38 4C 0F 45 C0 48 8B 43 30";
+    inline constexpr const char* kSig_BountyRegister4014 =
+        "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 70 4D 8B E1 4D 8B F0 48 8B FA 48 8B D9 33 F6";
+    inline constexpr const char* kSig_BountyRegisterCaller4014 =
+        "48 8B 85 60 03 00 00 48 89 44 24 28 0F B6 85 58 03 00 00 88 44 24 20 4C 8B 8D 50 03 00 00 4D 8B C5 49 8B D7 48 8B CE E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ??";
+
     // --- Wanted level & Bounty (WantedInfo table & Crime Evaluator hook) ----
     // _increasePrice is how much a crime adds to your bounty (WantedInfo+0x18).
     inline constexpr const char* kStr_WantedInfoTable = "WantedInfo";
@@ -1358,7 +1514,7 @@ namespace trinity::game
     inline constexpr uintptr_t kOff_WantedDef_IsBlocked     = 0x0A; // u8
     inline constexpr uint32_t  kWantedRows_Max = 4096;
 
-    // Evaluates crime records on actors; returning 7 (eWantedState_None) blocks Witness/Pursuit/Bounty
+    // Legacy read-only aggregate: RCX component, RDX uint64 cutoff, BYTE result.
     inline constexpr const char* kSig_EvaluateCrimeWantedState =
         "48 89 5C 24 08 48 8B 41 40 45 33 D2 8B 49 48 48 8B DA 4C 6B D9 38 41 B0 07";
 
@@ -1457,7 +1613,10 @@ namespace trinity::game
     //   match+2 : disp32 of `cmp cs:byte_606B9CE, 1`  (flag; next instr +7)
     //   match+37: `vmovss xmm0, cs:dword_615A4F0`     (value; 8-byte instr)
     // IDB match at 0x8FC348. Unique block.
-    // TU 2.01+ direct function entry for FrameTimerUpdate (unique match @ 0x140A541C0):
+    // TU 2.07.01 direct entry, unique @ 0x140C8A8D0; appMgr+68 -> delta+6C/scaled+68.
+    inline constexpr const char* kSig_FrameTimerBody_TU207 =
+        "48 8B C4 48 89 58 10 48 89 68 18 48 89 70 20 57 41 54 41 55 41 56 41 57 "
+        "48 81 EC C0 01 00 00 C5 F8 29 70 C8";
     inline constexpr const char* kSig_FrameTimerBody =
         "48 8B C4 48 89 58 10 48 89 68 18 56 57 41 54 41 56 41 57 48 81 EC B0 01 00 00 C5 F8 29 70";
 
@@ -1585,6 +1744,17 @@ namespace trinity::game
     inline constexpr const char* kSig_WeatherDust =
         
         "48 8B 41 60 41 B8 48 00 00 00 48 85 C0 41 B9 60 01 00 00 48 8D 50 20 B8 D4 01 00 00 49 0F 44 D0";
+    // TU 2.07.01: weather source moved +60 -> +38, selector into [+30]+29.
+    // Unique native entries: rain 1442EFA60, snow 1442EFB10, dust 1442EFBC0.
+    inline constexpr const char* kSig_WeatherRain_TU207 =
+        "48 8B 51 38 4C 8B D1 48 85 D2 B9 48 00 00 00 48 8D 42 20 48 0F 44 C1 "
+        "4C 8B 08 49 8B 42 30 4D 8D 81 70 01 00 00 80 78 29 00 74 12";
+    inline constexpr const char* kSig_WeatherSnow_TU207 =
+        "48 8B 51 38 4C 8B D1 48 85 D2 B9 48 00 00 00 48 8D 42 20 48 0F 44 C1 "
+        "4C 8B 08 49 8B 42 30 4D 8D 81 6C 01 00 00 80 78 29 00 74 12";
+    inline constexpr const char* kSig_WeatherDust_TU207 =
+        "48 8B 41 38 41 B8 48 00 00 00 48 85 C0 41 B9 60 01 00 00 48 8D 50 20 "
+        "B8 D4 01 00 00 49 0F 44 D0 4C 8B 02 4D 85 C0 49 8D 90 AC 01 00 00";
 
     // TU 2.01+ WindPack (unique match @ 0x143CC9B10)
     inline constexpr const char* kSig_WindPack =
@@ -1610,6 +1780,11 @@ namespace trinity::game
     inline constexpr const char* kSig_EnvManager =
         
         "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 60 48 8B 88 70 0F 00 00 48 8B 81 90 00 00 00";
+    // TU 2.07.01 @ 140F1E610: same virtual +60 / entity+F70, new pinned caller.
+    // RIP target 146FBDA88; weather-field id +100 distinguishes this site.
+    inline constexpr const char* kSig_EnvManager_TU207 =
+        "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 60 8B 93 00 01 00 00 C5 F8 28 D6 "
+        "48 8B 88 70 0F 00 00 E8 ?? ?? ?? ??";
     inline constexpr uintptr_t kOff_EnvManager_Mov = 3;
     inline constexpr int       kLen_EnvManager_Mov = 7;
 
@@ -2032,6 +2207,23 @@ namespace trinity::game
     // dyeable-prefab registry (partprefabdyeslotinfo) live in dye_data.h,
     // generated straight from this install's own data tables by
     // scripts/gen_dye_data.py - rerun it after a game patch.
+
+    // PE4014: transaction prepare owns the actor at [rcx]. Its sole signed
+    // arithmetic call passes operation+30 (0x78-byte working record), source
+    // byte operation+28, requested i64 gain operation+20 and three stack args.
+    // Source names are parsed by native 141D67350: 1=Greet, 2=Present,
+    // 3=QuestComplete, 14=Talk (observed NPC dialogue +5). See native proof and
+    // work/trust-observed-source-fix.md; the source gate is intentionally named.
+    inline constexpr const char* kSig_FriendlyPrepare4014 =
+        "48 89 54 24 10 48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 "
+        "48 8D 6C 24 E1 48 81 EC 88 00 00 00 4C 8B 21 33 DB 4C 8B FA";
+    inline constexpr const char* kSig_FriendlyArithmeticCall4014 =
+        "45 0F B6 40 28 88 44 24 28 48 8D 45 D7 48 89 44 24 20 C5 F8 77 "
+        "E8 ?? ?? ?? ?? 8B 00 85 C0";
+    // Final derived ServerFriendly component construction, not its base-class
+    // initializer or client replica. LEA at +5 binds the exact vtable.
+    inline constexpr const char* kSig_FriendlyServerType4014 =
+        "66 44 89 6F 68 48 8D 05 ?? ?? ?? ?? 48 89 07 EB 03 48 8B FB 48 89 5D 58";
 
     // --- Trust Multiplier: scale the friendly ("Friendly"/???) gain --------
     // "Friendly" is the engine's TRUST value for both NPCs (gifting) and

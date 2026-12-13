@@ -57,7 +57,14 @@ namespace trinity::game
         std::future<bool> s_profileSave;
 
         // --- Resolved engine entry points --------------------------------
-        using EquipBatch_t    = void* (__fastcall*)(void*, void*, void*, void*);
+        struct EquipBatchVector;
+        struct EquipBatchView
+        {
+            EquipBatchVector* primary;
+            EquipBatchVector* fallback;
+        };
+        // Native wrappers contain 0xF0 incoming rows, not installed 0xD0 rows.
+        using EquipBatch_t = int* (__fastcall*)(void*, int*, const EquipBatchView*, const EquipBatchView*);
         using DyeApplyBatch_t = int*  (__fastcall*)(void*, int*, void*);
         using DyeUpsert_t     = void* (__fastcall*)(void*, const void*);
 
@@ -99,6 +106,15 @@ namespace trinity::game
             "48 8D 05 ?? ?? ?? ?? 41 B8 04 00 00 00 48 8D 95 D0 00 00 00 "
             "48 8D 4D 80 4C 3B C8 75 07 E8 ?? ?? ?? ?? EB 03 41 FF D1 "
             "84 C0 75 15 8B 05 ?? ?? ?? ?? 89 06";
+        // TU207 dye ack calls 140B305D0 after resolving this exact client registry.
+        constexpr const char* kSig_DyeClientRegistry_TU207 =
+            "48 8B 05 ?? ?? ?? ?? 4C 8B 60 38 48 8B 45 80 4C 8B 48 28 "
+            "48 8D 05 ?? ?? ?? ?? 41 B8 04 00 00 00 48 8D 95 00 08 00 00 "
+            "48 8D 4D 80 4C 3B C8 75 ?? E8 ?? ?? ?? ?? EB ?? 41 FF D1 "
+            "84 C0 75 ?? 8B 05 ?? ?? ?? ?? 41 89 06 48 89 75 80 48 89 7D 80 "
+            "E9 ?? ?? ?? ?? 8B 95 00 08 00 00 85 D2 74 ?? 8B C2 25 00 00 00 30 "
+            "3D 00 00 00 10 74 ?? 49 8B CC E8 ?? ?? ?? ?? 84 C0 74 ?? "
+            "8B 05 ?? ?? ?? ?? 41 89 06 48 89 75 80 48 89 7D 80 E9 ?? ?? ?? ?? 33 F6";
         uintptr_t g_clientRegistryGlobal = 0;
 
         // Set while the auto-restore replays batches: the toast hook drops the
@@ -666,28 +682,24 @@ namespace trinity::game
             return FindCharacterFallback(targetIdx);
         }
 
-        void* __fastcall hkEquipBatch(void* a1, void* a2, void* a3, void* a4)
+        int* __fastcall hkEquipBatch(void* component, int* outErr,
+                                     const EquipBatchView* newRows, const EquipBatchView* oldRows)
         {
+            int* result = oEquipBatch(component, outErr, newRows, oldRows);
             __try
             {
-                const uintptr_t comp = reinterpret_cast<uintptr_t>(a1);
-                if (comp >= kMinPointer && CompValid(comp))
+                const uintptr_t comp = reinterpret_cast<uintptr_t>(component);
+                if (result == outErr && outErr && *outErr == 0 && IsNativeClientEquip(comp) && CompValid(comp))
                 {
                     s_uiEpoch.fetch_add(1, std::memory_order_release);
                     s_lastEquipChangeMs.store(GetTickCount64(), std::memory_order_release);
                     if (CompHasHorseGear(comp))
-                    {
                         g_mountComp.store(comp, std::memory_order_release);
-                    }
-                    else if (g_comp.load(std::memory_order_relaxed) != comp)
-                    {
+                    else
                         g_comp.store(comp, std::memory_order_release);
-                    }
                 }
             }
             __except (EXCEPTION_EXECUTE_HANDLER) {}
-            void* result = oEquipBatch(a1, a2, a3, a4);
-            s_uiEpoch.fetch_add(1, std::memory_order_release);
             return result;
         }
 
@@ -1385,12 +1397,6 @@ namespace trinity::game
             __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
         }
 
-        bool TriggerEquipRefresh(uintptr_t comp)
-        {
-            (void)comp;
-            return false;
-        }
-
         bool CallDyeVisualSet(uintptr_t comp, uintptr_t entry, const uint8_t rec[16],
                               uint16_t tag, int channel, bool forceRetry = false)
         {
@@ -1657,11 +1663,10 @@ namespace trinity::game
 
         struct DyeRealmGuard
         {
-            uint8_t previous = 0;
-            uintptr_t address = Inventory::RealmFlagAddress(&previous);
+            Inventory::RealmState previous{};
             bool active = false;
-            explicit DyeRealmGuard(uint8_t realm) { active = address && Inventory::WriteRealmFlags(address, realm); }
-            ~DyeRealmGuard() { if (active) Inventory::WriteRealmFlags(address, previous); }
+            explicit DyeRealmGuard(uint8_t realm) { active = Inventory::SwitchRealm(realm, previous); }
+            ~DyeRealmGuard() { if (active) Inventory::RestoreRealm(previous); }
         };
 
         bool SourceItemValid(const DyeItemIdentity& item)
@@ -2915,7 +2920,9 @@ namespace trinity::game
             }
         }
 
-        const auto registryAnchors = mem::FindAllMatches(kSig_DyeClientRegistry, 2);
+        const uint16_t revision = core::GetGameVersion().revision;
+        const auto registryAnchors = mem::FindAllMatches(revision >= 4014
+            ? kSig_DyeClientRegistry_TU207 : kSig_DyeClientRegistry, 2);
         g_clientRegistryGlobal = registryAnchors.size() == 1
             ? mem::ResolveRipAt(registryAnchors[0], 7) : 0;
         if (g_clientRegistryGlobal)
@@ -2924,11 +2931,27 @@ namespace trinity::game
         else
             LOG_WARN("dye: native client registry anchor missing/ambiguous; owner-root discovery only.");
 
-        if (!mem::InstallHook("dye: equip-batch", kSig_EquipBatch, nullptr,
-                              &hkEquipBatch, &oEquipBatch, &g_equipTarget))
+        if (revision >= 4014)
+        {
+            const auto batch = mem::FindAllMatches(kSig_EquipBatch_TU207, 2);
+            if (batch.size() == 1)
+                mem::InstallHook("dye: equip-batch TU207", kSig_EquipBatch_TU207,
+                    "native equipment capture unavailable", &hkEquipBatch, &oEquipBatch, &g_equipTarget);
+            else
+                LOG_WARN("dye: TU207 equipment batch missing/ambiguous (%zu); no legacy fallback.", batch.size());
+        }
+        else if (revision >= 3400)
+        {
+            // The historical short signature captures an unrelated context
+            // operation on 3460 as well as 4014, not equipment.
+            mem::InstallHook("dye: equip-batch legacy", kSig_EquipBatch_Legacy,
+                "native equipment capture unavailable", &hkEquipBatch, &oEquipBatch, &g_equipTarget);
+        }
+        else if (!mem::InstallHook("dye: equip-batch", kSig_EquipBatch, nullptr,
+                                   &hkEquipBatch, &oEquipBatch, &g_equipTarget))
         {
             mem::InstallHook("dye: equip-batch legacy", kSig_EquipBatch_Legacy, nullptr,
-                             &hkEquipBatch, &oEquipBatch, &g_equipTarget);
+                &hkEquipBatch, &oEquipBatch, &g_equipTarget);
         }
 
         // Dye toast suppressor: the auto-restore replays batches silently.
@@ -3081,14 +3104,14 @@ namespace trinity::game
     uintptr_t Dye::HookedClientComp()
     {
         const uintptr_t hooked = g_comp.load(std::memory_order_acquire);
-        if (CompValid(hooked)) return hooked;
+        if (IsNativeClientEquip(hooked) && CompValid(hooked)) return hooked;
         return 0;
     }
 
     uintptr_t Dye::HookedMountComp()
     {
         const uintptr_t hooked = g_mountComp.load(std::memory_order_acquire);
-        if (CompValid(hooked)) return hooked;
+        if (IsNativeClientEquip(hooked) && CompValid(hooked)) return hooked;
         return 0;
     }
 
@@ -3111,14 +3134,9 @@ namespace trinity::game
         return ResolveDyeRenderTarget(item, source, 0, false).comp;
     }
 
-    void* Dye::GetEquipBatch()
-    {
-        return reinterpret_cast<void*>(oEquipBatch);
-    }
-
     void Dye::TriggerEquipMeshRebuild(uintptr_t comp)
     {
-        TriggerEquipRefresh(comp);
+        Equipment::TriggerEquipEffectRefresh(comp);
     }
 
     int Dye::SlotCount()

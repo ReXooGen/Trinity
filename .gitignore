@@ -69,3 +69,12 @@ scratch/scripts/
 scratch/
 
 /work/
+
+# Local tests, handoffs and workspace state
+/test/
+/tests/
+/handoff/
+/HANDOFF_*.md
+/omp
+/.omp/
+/imgui.ini

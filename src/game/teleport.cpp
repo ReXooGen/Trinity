@@ -1,5 +1,6 @@
 #include "teleport.h"
 #include "../core/tick_metrics.h"
+#include "../core/version_detect.h"
 
 #include <Windows.h>
 #include <TlHelp32.h>
@@ -23,6 +24,8 @@
 
 #include "offsets.h"
 #include "map_marker.h"
+#include "info_table.h"
+#include "info_keys.h"
 #include "marker_teleport_logic.h"
 #include "player.h"
 #include "world.h"
@@ -68,17 +71,21 @@ namespace trinity::game
         using TravelFn = char(__fastcall*)(void*, int, unsigned int, unsigned int);
         TravelFn   g_travelFn = nullptr;
 
-        // Data-table resolvers, found by the string-anchored scan in Install()
-        // (their bodies are shared template clones - a byte pattern matches ~25
-        // sibling resolvers, so each is anchored on its unique table-name
-        // string; see offsets.h). Each takes &key and returns the row pointer,
-        // lazy-loading the row on first touch => call on the game thread only.
-        // TU 2.04 takes the key by value in edx; older builds read *rcx. Passing both serves either.
+        // Legacy row resolvers capture their table internally. TU 2.07's
+        // getters take the table explicitly; its name-anchored loader returns
+        // a status object, not a descriptor, and is never called through here.
         using TableResolve_t = uintptr_t(__fastcall*)(uint32_t*, uint32_t);
         TableResolve_t g_sceneResolver = nullptr; // LevelGimmickSceneObjectInfo
         uintptr_t      g_registryGlobal = 0;      // qword holding the scene registry ptr
         TableResolve_t g_lvlResolver = nullptr;   // FieldLevelNameTableInfo (area names)
         uintptr_t      g_lvlRegistryGlobal = 0;
+        using InfoTableGetter = uintptr_t(__fastcall*)(uintptr_t, uint32_t);
+        using NodeTransform = uintptr_t(__fastcall*)(uintptr_t, float*);
+        InfoTableGetter g_sceneGetter = nullptr;
+        InfoTableGetter g_lvlGetter = nullptr;
+        NodeTransform g_nodeTransform = nullptr;
+        bool g_modernTravel = false;
+        bool g_wideLegacyNodes = false;
 
         // Locomotion sub-step driver (IDB sub_1435C1EE0 / 0x1435C1EE0) - Super Run's hook point.
         // Prototype: void __fastcall hkLocoStep(uintptr_t comp, float* pDt)
@@ -166,6 +173,7 @@ namespace trinity::game
         std::atomic<float> g_pendingDestX{0.0f};
         std::atomic<float> g_pendingDestY{0.0f};
         std::atomic<float> g_pendingDestZ{0.0f};
+        std::atomic<float> g_pendingMarkerX{0.0f}, g_pendingMarkerY{0.0f}, g_pendingMarkerZ{0.0f};
         std::atomic<Teleport::MarkerStatus> g_markerResult{Teleport::MarkerStatus::WriteFailed};
         std::atomic<bool> g_markerResultReady{false};
 
@@ -224,6 +232,12 @@ namespace trinity::game
 
         void __fastcall hkSetDestinationMarker(uintptr_t controller, const float* coords)
         {
+            if (core::GetGameVersion().revision == 4014)
+            {
+                // This is a generic moving-icon position setter, not a pin event.
+                if (oSetDestinationMarker) oSetDestinationMarker(controller, coords);
+                return;
+            }
             const uintptr_t authCtrl = g_destMarkerController.load(std::memory_order_acquire);
             if (authCtrl != 0)
             {
@@ -282,16 +296,6 @@ namespace trinity::game
                     g_destMarkerXY.store(xy, std::memory_order_release);
                     g_destMarkerZ.store(z, std::memory_order_release);
                     g_destMarkerHasCoords.store(true, std::memory_order_release);
-
-                    static float s_lastLoggedX = 0.0f;
-                    static float s_lastLoggedZ = 0.0f;
-                    if (std::abs(coords[0] - s_lastLoggedX) > 1.0f || std::abs(coords[2] - s_lastLoggedZ) > 1.0f)
-                    {
-                        s_lastLoggedX = coords[0];
-                        s_lastLoggedZ = coords[2];
-                        LOG_OK("teleport: destination marker pin set! ctrl=0x%p coords=(%.2f, %.2f, %.2f)",
-                               reinterpret_cast<void*>(controller), coords[0], coords[1], coords[2]);
-                    }
                 }
             }
 
@@ -1010,6 +1014,16 @@ namespace trinity::game
 
         bool FindActiveMarker(Vec3& marker)
         {
+            if (core::GetGameVersion().revision == 4014)
+            {
+                // A cleared/unreadable native waypoint is final: movement and
+                // route captures must never resurrect it as a manual map pin.
+                MapMarkerPosition current{};
+                if (!ReadCurrentMapMarker(g_markerDestinationGlobal, &ReadMarkerPointer,
+                                          &ReadMarkerPosition, current)) return false;
+                marker = {current.x, current.y, current.z};
+                return true;
+            }
             if (g_markerDestinationGlobal != 0)
             {
                 MapMarkerPosition current{};
@@ -1100,6 +1114,17 @@ namespace trinity::game
             return false;
         }
 
+        bool PendingMapMarkerCurrent()
+        {
+            if (core::GetGameVersion().revision != 4014 ||
+                !g_pendingFromMapMarker.load(std::memory_order_relaxed)) return true;
+            Vec3 current{};
+            return FindActiveMarker(current) &&
+                current.x == g_pendingMarkerX.load(std::memory_order_relaxed) &&
+                current.y == g_pendingMarkerY.load(std::memory_order_relaxed) &&
+                current.z == g_pendingMarkerZ.load(std::memory_order_relaxed);
+        }
+
         void ClearActiveMarker()
         {
             for (auto& slot : g_markerCandidates)
@@ -1124,6 +1149,85 @@ namespace trinity::game
             uintptr_t r = 0;
             if (g_registryGlobal && ReadPtr(g_registryGlobal, &r) && r >= kMinPointer) return r;
             return 0;
+        }
+
+        uintptr_t ResolveCatalogRow(TableResolve_t legacy, InfoTableGetter getter,
+                                    uintptr_t table, const InfoTableView& view, uint32_t key)
+        {
+            if (!g_modernTravel) return CallTableResolver(legacy, key);
+            if (!getter || key >= view.count) return 0;
+            const uintptr_t resident = view.Row(key);
+            if (resident) return resident;
+            __try { return getter(table, key); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+        }
+
+
+        bool ReadCatalogPosition(uintptr_t node, float pos[3])
+        {
+            if (!g_modernTravel)
+                return ReadVec3(node + (g_wideLegacyNodes ? kOff_Node_Position : kOff_Node_Position_Legacy), pos);
+            if (!g_nodeTransform) return false;
+            // Native travel combines the world and teleport-offset transforms.
+            float transform[10]{};
+            __try
+            {
+                if (g_nodeTransform(node, transform) != reinterpret_cast<uintptr_t>(transform)) return false;
+                constexpr size_t first = kOff_NodeTransform_Position_TU207 / sizeof(float);
+                pos[0] = transform[first];
+                pos[1] = transform[first + 1];
+                pos[2] = transform[first + 2];
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+            return std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]);
+        }
+
+        bool FindModernScene(uintptr_t table, uint32_t hash, uint32_t sceneCount, uint32_t& scene)
+        {
+            uint32_t buckets = 0, size = 0;
+            uintptr_t bucketArray = 0, entries = 0;
+            if (!Read32(table + kOff_SceneTable_KeyBucketCount_TU207, &buckets) ||
+                !Read32(table + kOff_SceneTable_KeySize_TU207, &size) ||
+                buckets == 0 || buckets > 100000 || size == 0 || size > 1000000 ||
+                !ReadPtr(table + kOff_SceneTable_KeyBuckets_TU207, &bucketArray) ||
+                !ReadPtr(table + kOff_SceneTable_KeyEntries_TU207, &entries) ||
+                !mem::IsValidUserPtr(bucketArray) || !mem::IsValidUserPtr(entries) ||
+                buckets > (mem::kMaxPointer - bucketArray) / kLvlBucket_Stride ||
+                size > (mem::kMaxPointer - entries) / sizeof(uintptr_t)) return false;
+            const uintptr_t bucket = bucketArray + kLvlBucket_Stride * (hash % buckets);
+            uint32_t count = 0;
+            if (!Read32(bucket, &count) || count > 31) return false;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const uintptr_t pair = bucket + kOff_LvlBucket_Pairs + 8ull * i;
+                uint32_t key = 0, index = 0, storedKey = 0;
+                uintptr_t entry = 0;
+                if (!Read32(pair, &key) || key != hash || !Read32(pair + 4, &index) || index >= size ||
+                    !ReadPtr(entries + 8ull * index, &entry) || !mem::IsValidUserPtr(entry) ||
+                    !Read32(entry + 4, &storedKey) || storedKey != hash ||
+                    !Read32(entry + 8, &scene)) continue;
+                return scene < sceneCount;
+            }
+            return false;
+        }
+
+        void DispatchQueuedTravel(int scene, int index)
+        {
+            if (!g_travelFn || scene < 0 || index < 0) return;
+            if (g_modernTravel)
+            {
+                const uintptr_t reg = Registry();
+                InfoTableView table;
+                if (!ReadInfoTable(reg, table, true) || static_cast<uint32_t>(scene) >= table.count) return;
+                const uintptr_t row = ResolveCatalogRow(nullptr, g_sceneGetter, reg, table, static_cast<uint32_t>(scene));
+                uint32_t count = 0;
+                uint8_t blocked = 0;
+                if (!mem::IsValidUserPtr(row) || !Read32(row + kOff_SceneDesc_NodeCount_TU207, &count) ||
+                    static_cast<uint32_t>(index) >= count ||
+                    !Read8(row + kOff_SceneDesc_IsBlocked_TU207, &blocked) || blocked) return;
+            }
+            __try { g_travelFn(nullptr, scene, static_cast<unsigned int>(index), 0); }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
 
         // The gimmick object's first std::string (inline or heap) is the node's
@@ -1156,19 +1260,27 @@ namespace trinity::game
         void BuildAreaBoxes()
         {
             if (g_areaBoxesBuilt) return;
-            g_areaBoxesBuilt = true; // one attempt; partial results are fine
-            if (!g_lvlResolver || !g_lvlRegistryGlobal) return;
+            if (!(g_modernTravel ? g_lvlGetter != nullptr : g_lvlResolver != nullptr) || !g_lvlRegistryGlobal) return;
 
             uintptr_t reg = 0;
             if (!ReadPtr(g_lvlRegistryGlobal, &reg) || reg < kMinPointer) return;
+            InfoTableView table;
             uint32_t fieldCount = 0;
-            if (!Read32(reg + kOff_Registry_SceneCount, &fieldCount) ||
-                fieldCount == 0 || fieldCount > 4096)
-                return;
+            if (g_modernTravel)
+            {
+                if (!ReadInfoTable(reg, table, true)) return;
+                fieldCount = table.count;
+            }
+            else if (!Read32(reg + kOff_Registry_SceneCount, &fieldCount)) return;
+            if (fieldCount == 0 || fieldCount > 4096) return;
+            g_areaBoxesBuilt = true;
+            const uintptr_t nameOffset = g_modernTravel ? kOff_LvlEntry_Name_TU207 : kOff_LvlEntry_Name;
+            const uintptr_t boxOffset = g_modernTravel ? kOff_LvlEntry_Box_TU207 : kOff_LvlEntry_Box;
+            const uintptr_t sectorOffset = g_modernTravel ? kOff_LvlEntry_IsSector_TU207 : kOff_LvlEntry_IsSector;
 
             for (uint32_t f = 0; f < fieldCount; ++f)
             {
-                const uintptr_t row = CallTableResolver(g_lvlResolver, f);
+                const uintptr_t row = ResolveCatalogRow(g_lvlResolver, g_lvlGetter, reg, table, f);
                 if (row < kMinPointer) continue;
 
                 uint32_t buckets = 0, size = 0;
@@ -1178,8 +1290,10 @@ namespace trinity::game
                 if (buckets == 0 || buckets > 100000 || size == 0 || size > 1000000)
                     continue;
                 uintptr_t bArr = 0, eArr = 0;
-                if (!ReadPtr(row + kOff_LvlRow_Buckets, &bArr) || bArr < kMinPointer) continue;
-                if (!ReadPtr(row + kOff_LvlRow_Entries, &eArr) || eArr < kMinPointer) continue;
+                if (!ReadPtr(row + kOff_LvlRow_Buckets, &bArr) || !mem::IsValidUserPtr(bArr) ||
+                    buckets > (mem::kMaxPointer - bArr) / kLvlBucket_Stride) continue;
+                if (!ReadPtr(row + kOff_LvlRow_Entries, &eArr) || !mem::IsValidUserPtr(eArr) ||
+                    size > (mem::kMaxPointer - eArr) / sizeof(uintptr_t)) continue;
 
                 for (uint32_t b = 0; b < buckets; ++b)
                 {
@@ -1189,20 +1303,20 @@ namespace trinity::game
                     for (uint32_t k = 0; k < n; ++k)
                     {
                         uint32_t idx = 0;
-                        if (!Read32(bucket + kOff_LvlBucket_Pairs + 8ull * k + 4, &idx)) continue;
+                        if (!Read32(bucket + kOff_LvlBucket_Pairs + 8ull * k + 4, &idx) || idx >= size) continue;
                         uintptr_t e = 0;
                         if (!ReadPtr(eArr + 8ull * idx, &e) || e < kMinPointer) continue;
 
                         uint8_t isSector = 0;
-                        if (!Read8(e + kOff_LvlEntry_IsSector, &isSector) || isSector) continue;
+                        if (!Read8(e + sectorOffset, &isSector) || isSector) continue;
 
                         char name[96];
-                        if (!ReadEngineString(e + kOff_LvlEntry_Name, name, sizeof(name))) continue;
+                        if (!ReadEngineString(e + nameOffset, name, sizeof(name))) continue;
                         if (IsNoiseAreaName(name)) continue;
 
                         float box[6];
-                        bool ok = ReadVec3(e + kOff_LvlEntry_Box, box) &&
-                                  ReadVec3(e + kOff_LvlEntry_Box + 12, box + 3);
+                        bool ok = ReadVec3(e + boxOffset, box) &&
+                                  ReadVec3(e + boxOffset + 12, box + 3);
                         if (!ok) continue;
                         bool sane = true;
                         for (float v : box) if (!(v > -200000.0f && v < 200000.0f)) { sane = false; break; }
@@ -1469,39 +1583,63 @@ namespace trinity::game
 
         bool BuildCatalogGameThread()
         {
-            uintptr_t reg = Registry();
-            if (!reg || !g_sceneResolver) return false;
+            const uintptr_t reg = Registry();
+            if (!reg || !(g_modernTravel ? g_sceneGetter != nullptr : g_sceneResolver != nullptr)) return false;
+            InfoTableView table;
             uint32_t sceneCount = 0;
-            if (!Read32(reg + kOff_Registry_SceneCount, &sceneCount) ||
-                sceneCount == 0 || sceneCount > 100000)
-                return false;
+            if (g_modernTravel)
+            {
+                if (!g_nodeTransform || !ReadInfoTable(reg, table, true)) return false;
+                sceneCount = table.count;
+            }
+            else if (!Read32(reg + kOff_Registry_SceneCount, &sceneCount)) return false;
+            if (sceneCount == 0 || sceneCount > 100000) return false;
 
             BuildAreaBoxes();
 
             std::vector<TpCategory> cats;
 
-            for (uint32_t s = 0; s < sceneCount; ++s)
+            const uint32_t candidates = g_modernTravel ? static_cast<uint32_t>(std::size(kSceneRules)) : sceneCount;
+            for (uint32_t candidate = 0; candidate < candidates; ++candidate)
             {
-                // The resolver (not the raw table slot): it lazy-loads the row,
-                // which is exactly why this build runs on the game thread.
-                uintptr_t d = CallTableResolver(g_sceneResolver, s);
-                if (d < kMinPointer) continue;
+                uint32_t s = candidate, sceneKey = 0;
+                const SceneRule* rule = nullptr;
+                if (g_modernTravel)
+                {
+                    rule = &kSceneRules[candidate];
+                    if (!ResolveAuthoredInfoKeyInDescriptor(reg, rule->rawKey, sceneKey) ||
+                        !FindModernScene(reg, sceneKey, sceneCount, s)) continue;
+                }
+                // All lazy loading stays inside the movement/game-thread hook.
+                const uintptr_t d = ResolveCatalogRow(g_sceneResolver, g_sceneGetter, reg, table, s);
+                if (!mem::IsValidUserPtr(d)) continue;
+                if (g_modernTravel)
+                {
+                    uint32_t storedKey = 0;
+                    if (!Read32(d, &storedKey) || storedKey != sceneKey) continue;
+                }
+                else
+                {
+                    char sceneKey[96]{};
+                    if (!ReadEngineString(d + kOff_SceneDesc_StringKey, sceneKey, sizeof(sceneKey))) continue;
+                    rule = FindSceneRule(sceneKey);
+                    if (!rule) continue;
+                }
+
+                const uintptr_t countOffset = g_modernTravel ? kOff_SceneDesc_NodeCount_TU207 : kOff_SceneDesc_NodeCount;
+                const uintptr_t arrayOffset = g_modernTravel ? kOff_SceneDesc_NodeArray_TU207 : kOff_SceneDesc_NodeArray;
+                const uintptr_t blockedOffset = g_modernTravel ? kOff_SceneDesc_IsBlocked_TU207 : kOff_SceneDesc_IsBlocked;
+                const uintptr_t teleportOffset = g_modernTravel ? kOff_SceneDesc_UseTeleport_TU207 : kOff_SceneDesc_UseTeleport;
+                const uintptr_t nodeStride = g_modernTravel ? kNode_Stride_TU207 :
+                    (g_wideLegacyNodes ? kNode_Stride : kNode_Stride_Legacy);
                 uint32_t nc = 0;
                 uintptr_t na = 0;
-                if (!Read32(d + kOff_SceneDesc_NodeCount, &nc) || nc == 0 || nc > 1000000) continue;
-                if (!ReadPtr(d + kOff_SceneDesc_NodeArray, &na) || na < kMinPointer) continue;
-
                 uint8_t blocked = 0, useTeleport = 0;
-                Read8(d + kOff_SceneDesc_IsBlocked, &blocked);
-                Read8(d + kOff_SceneDesc_UseTeleport, &useTeleport);
-                if (blocked) continue;
-
-                char sceneKey[96];
-                if (!ReadEngineString(d + kOff_SceneDesc_StringKey, sceneKey, sizeof(sceneKey)))
-                    continue; // no key -> can't match the curated table below
-
-                const SceneRule* rule = FindSceneRule(sceneKey);
-                if (!rule) continue; // not on the curated list - drop entirely
+                if (!Read32(d + countOffset, &nc) || nc == 0 || nc > 1000000 ||
+                    !ReadPtr(d + arrayOffset, &na) || !mem::IsValidUserPtr(na) ||
+                    nc > (mem::kMaxPointer - na) / nodeStride ||
+                    !Read8(d + blockedOffset, &blocked) || blocked ||
+                    !Read8(d + teleportOffset, &useTeleport)) continue;
 
                 TpCategory* cat = nullptr;
                 for (TpCategory& c : cats)
@@ -1513,15 +1651,13 @@ namespace trinity::game
                     cat->name = rule->category;
                 }
 
-                const bool isModernTU = (mem::FindPattern(kSig_TravelToNode) != 0);
-                const uintptr_t nodeStride = isModernTU ? kNode_Stride : kNode_Stride_Legacy;
-                const uintptr_t posOffset  = isModernTU ? kOff_Node_Position : kOff_Node_Position_Legacy;
-
+                const uintptr_t aliasOffset = g_modernTravel ? kOff_Node_AliasName_TU207 : kOff_Node_AliasName;
+                const uintptr_t levelOffset = g_modernTravel ? kOff_Node_LevelName_TU207 : kOff_Node_LevelName;
                 for (uint32_t i = 0; i < nc; ++i)
                 {
                     const uintptr_t node = na + nodeStride * i;
                     float pos[3] = { 0.0f, 0.0f, 0.0f };
-                    ReadVec3(node + posOffset, pos);
+                    if (!ReadCatalogPosition(node, pos)) continue;
 
                     // Raw per-node label, same source the manual mapping above
                     // was built from: the area-box name for a real fast-travel
@@ -1533,11 +1669,11 @@ namespace trinity::game
                         if (const AreaBox* box = AreaAt(pos[0], pos[1], pos[2]))
                             raw = box->name;
                     }
-                    else
+                    if (raw.empty())
                     {
                         char label[128]{};
-                        if (ReadEngineString(node + kOff_Node_AliasName, label, sizeof(label)) ||
-                            ReadEngineString(node + kOff_Node_LevelName, label, sizeof(label)))
+                        if (ReadEngineString(node + aliasOffset, label, sizeof(label)) ||
+                            ReadEngineString(node + levelOffset, label, sizeof(label)))
                             raw = label;
                     }
                     if (raw.empty())
@@ -1556,6 +1692,8 @@ namespace trinity::game
                 }
             }
 
+            cats.erase(std::remove_if(cats.begin(), cats.end(),
+                [](const TpCategory& cat) { return cat.nodes.empty(); }), cats.end());
             if (cats.empty()) return false;
 
             std::stable_sort(cats.begin(), cats.end(),
@@ -1963,44 +2101,58 @@ namespace trinity::game
             // teleport afterwards so the same frame cannot overwrite it.
             if (g_pendingMarkerTp.load(std::memory_order_acquire))
             {
-                const MapMarkerPosition destination{
-                    g_pendingDestX.load(std::memory_order_relaxed),
-                    g_pendingDestY.load(std::memory_order_relaxed),
-                    g_pendingDestZ.load(std::memory_order_relaxed)
-                };
-                const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
-                const bool applied = ApplyMarkerTeleportDestination(
-                    owner, markerPlayer >= kMinPointer ? markerPlayer : 0, destination, nullptr,
-                    &WriteTeleportPosition, &ReadTeleportPosition);
-
-                if (applied)
+                if (!PendingMapMarkerCurrent())
                 {
+                    g_pendingFromMapMarker.store(false, std::memory_order_relaxed);
                     g_pendingMarkerAttempts.store(0, std::memory_order_relaxed);
-                    Teleport::ActivateProtection(120000);
-                    if (g_pendingFromMapMarker.exchange(false, std::memory_order_relaxed))
-                        ClearActiveMarker();
                     if (g_pendingMarkerNotify.exchange(false, std::memory_order_relaxed))
                     {
-                        LOG_OK("teleport: map marker applied and verified at (%.2f, %.2f, %.2f).",
-                               destination.x, destination.y, destination.z);
-                        g_markerResult.store(Teleport::MarkerStatus::Success, std::memory_order_relaxed);
+                        g_markerResult.store(Teleport::MarkerStatus::NoMarker, std::memory_order_relaxed);
                         g_markerResultReady.store(true, std::memory_order_release);
                     }
-                    // Publish availability last so a render-thread request
-                    // cannot replace this transaction while it is finalized.
                     g_pendingMarkerTp.store(false, std::memory_order_release);
                 }
-                else if (g_pendingMarkerAttempts.fetch_add(1, std::memory_order_relaxed) + 1 >= 3)
+                else
                 {
-                    g_pendingMarkerAttempts.store(0, std::memory_order_relaxed);
-                    g_pendingFromMapMarker.store(false, std::memory_order_relaxed);
-                    if (g_pendingMarkerNotify.exchange(false, std::memory_order_relaxed))
+                    const MapMarkerPosition destination{
+                        g_pendingDestX.load(std::memory_order_relaxed),
+                        g_pendingDestY.load(std::memory_order_relaxed),
+                        g_pendingDestZ.load(std::memory_order_relaxed)
+                    };
+                    const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
+                    const bool applied = ApplyMarkerTeleportDestination(
+                        owner, markerPlayer >= kMinPointer ? markerPlayer : 0, destination, nullptr,
+                        &WriteTeleportPosition, &ReadTeleportPosition);
+
+                    if (applied)
                     {
-                        LOG_WARN("teleport: map marker write failed verification after 3 attempts.");
-                        g_markerResult.store(Teleport::MarkerStatus::WriteFailed, std::memory_order_relaxed);
-                        g_markerResultReady.store(true, std::memory_order_release);
+                        g_pendingMarkerAttempts.store(0, std::memory_order_relaxed);
+                        Teleport::ActivateProtection(120000);
+                        if (g_pendingFromMapMarker.exchange(false, std::memory_order_relaxed))
+                            ClearActiveMarker();
+                        if (g_pendingMarkerNotify.exchange(false, std::memory_order_relaxed))
+                        {
+                            LOG_OK("teleport: map marker applied and verified at (%.2f, %.2f, %.2f).",
+                                   destination.x, destination.y, destination.z);
+                            g_markerResult.store(Teleport::MarkerStatus::Success, std::memory_order_relaxed);
+                            g_markerResultReady.store(true, std::memory_order_release);
+                        }
+                        // Publish availability last so a render-thread request
+                        // cannot replace this transaction while it is finalized.
+                        g_pendingMarkerTp.store(false, std::memory_order_release);
                     }
-                    g_pendingMarkerTp.store(false, std::memory_order_release);
+                    else if (g_pendingMarkerAttempts.fetch_add(1, std::memory_order_relaxed) + 1 >= 3)
+                    {
+                        g_pendingMarkerAttempts.store(0, std::memory_order_relaxed);
+                        g_pendingFromMapMarker.store(false, std::memory_order_relaxed);
+                        if (g_pendingMarkerNotify.exchange(false, std::memory_order_relaxed))
+                        {
+                            LOG_WARN("teleport: map marker write failed verification after 3 attempts.");
+                            g_markerResult.store(Teleport::MarkerStatus::WriteFailed, std::memory_order_relaxed);
+                            g_markerResultReady.store(true, std::memory_order_release);
+                        }
+                        g_pendingMarkerTp.store(false, std::memory_order_release);
+                    }
                 }
             }
 
@@ -2050,11 +2202,7 @@ namespace trinity::game
                 const int scene = g_pendScene.load(std::memory_order_relaxed);
                 const int index = g_pendIndex.load(std::memory_order_relaxed);
                 g_pendValid.store(false, std::memory_order_release);
-                if (scene >= 0 && index >= 0)
-                {
-                    __try { g_travelFn(nullptr, scene, static_cast<unsigned int>(index), 0); }
-                    __except (EXCEPTION_EXECUTE_HANDLER) {}
-                }
+                DispatchQueuedTravel(scene, index);
             }
 
             // Build the catalog here: the area-name table lazy-loads its rows,
@@ -2227,6 +2375,36 @@ namespace trinity::game
             }
             return *globalOut != 0;
         }
+
+        uintptr_t FindUniqueTravelPattern(const char* pattern)
+        {
+            const auto matches = mem::FindAllMatches(pattern, 2);
+            if (matches.size() != 1) return 0;
+            MEMORY_BASIC_INFORMATION info{};
+            if (!VirtualQuery(reinterpret_cast<const void*>(matches.front()), &info, sizeof(info)) ||
+                info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
+                (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0)
+                return 0;
+            return matches.front();
+        }
+
+        bool ResolveModernCatalogTable(const char* pattern, size_t movOffset,
+                                       InfoTableGetter& getter, uintptr_t& global)
+        {
+            getter = nullptr;
+            global = 0;
+            const uintptr_t site = FindUniqueTravelPattern(pattern);
+            if (!site) return false;
+            const uintptr_t target = mem::ResolveCall(site + 9);
+            const uintptr_t tableGlobal = mem::ResolveRipAt(site + movOffset, 7);
+            const auto& module = mem::GameModule();
+            if (!module || module.size < sizeof(uintptr_t) ||
+                target < module.base || target - module.base >= module.size ||
+                tableGlobal < module.base || tableGlobal - module.base > module.size - sizeof(uintptr_t)) return false;
+            getter = reinterpret_cast<InfoTableGetter>(target);
+            global = tableGlobal;
+            return true;
+        }
     }
 
     bool Teleport::Install()
@@ -2238,13 +2416,16 @@ namespace trinity::game
         // Resolve the fast-travel trigger + the destination registry global.
         // Non-fatal if missing: position tracking still works, the fast-travel
         // menu just stays empty (logged).
-        uintptr_t travel = mem::FindPattern(kSig_TravelToNode);
-        if (!travel)
-            travel = mem::FindPattern(kSig_TravelToNode_TU201);
-        if (!travel)
-            travel = mem::FindPattern(kSig_TravelToNode_TU200);
-        if (!travel)
-            travel = mem::FindPattern(kSig_TravelToNode_Legacy);
+        uintptr_t travel = FindUniqueTravelPattern(kSig_TravelToNode_TU207);
+        g_modernTravel = travel != 0;
+        if (!g_modernTravel)
+        {
+            travel = mem::FindPattern(kSig_TravelToNode);
+            g_wideLegacyNodes = travel != 0;
+            if (!travel) travel = mem::FindPattern(kSig_TravelToNode_TU201);
+            if (!travel) travel = mem::FindPattern(kSig_TravelToNode_TU200);
+            if (!travel) travel = mem::FindPattern(kSig_TravelToNode_Legacy);
+        }
 
         if (travel)
         {
@@ -2255,19 +2436,24 @@ namespace trinity::game
             LOG_ERR("teleport: fast-travel trigger signature NOT FOUND - fast-travel menu disabled.");
         }
 
-        if (!ResolveTableResolver(kStr_GimmickSceneTable, &g_sceneResolver, &g_registryGlobal))
-            LOG_ERR("teleport: scene-registry resolver NOT FOUND - fast-travel menu disabled.");
-
-        // Named area boxes for waypoint labels (optional - degrades gracefully).
-        if (!ResolveTableResolver(kStr_LevelNameTable, &g_lvlResolver, &g_lvlRegistryGlobal))
+        if (g_modernTravel)
         {
-            if (!ResolveTableResolver("regioninfo", &g_lvlResolver, &g_lvlRegistryGlobal))
-            {
-                if (!ResolveTableResolver("fieldinfo", &g_lvlResolver, &g_lvlRegistryGlobal))
-                {
-                    LOG_WARN("teleport: area-name resolver not found - waypoint names fall back to indices.");
-                }
-            }
+            if (!ResolveModernCatalogTable(kSig_SceneTableCall_TU207, 2, g_sceneGetter, g_registryGlobal))
+                LOG_ERR("teleport: TU 2.07 scene getter/root not uniquely resolved - catalog disabled.");
+            g_nodeTransform = reinterpret_cast<NodeTransform>(FindUniqueTravelPattern(kSig_NodeTransform_TU207));
+            if (!g_nodeTransform)
+                LOG_ERR("teleport: TU 2.07 node transform not uniquely resolved - catalog disabled.");
+            if (!ResolveModernCatalogTable(kSig_LevelNameTableCall_TU207, 0, g_lvlGetter, g_lvlRegistryGlobal))
+                LOG_WARN("teleport: TU 2.07 area getter/root unavailable - using authored node names.");
+        }
+        else
+        {
+            if (!ResolveTableResolver(kStr_GimmickSceneTable, &g_sceneResolver, &g_registryGlobal))
+                LOG_ERR("teleport: scene-registry resolver NOT FOUND - fast-travel menu disabled.");
+            if (!ResolveTableResolver(kStr_LevelNameTable, &g_lvlResolver, &g_lvlRegistryGlobal) &&
+                !ResolveTableResolver("regioninfo", &g_lvlResolver, &g_lvlRegistryGlobal) &&
+                !ResolveTableResolver("fieldinfo", &g_lvlResolver, &g_lvlRegistryGlobal))
+                LOG_WARN("teleport: area-name resolver not found - using authored node names.");
         }
 
         // Locomotion sub-step driver (Super Run & horizontal drive velocity scaling).
@@ -2346,7 +2532,8 @@ namespace trinity::game
     bool Teleport::LoadCatalog()
     {
         if (g_catalogReady.load(std::memory_order_acquire)) return true;
-        if (!g_registryGlobal || !g_sceneResolver) return false; // discovery failed
+        if (!g_registryGlobal || !(g_modernTravel ?
+            g_sceneGetter && g_nodeTransform : g_sceneResolver != nullptr)) return false;
         // Ask the game thread to build it; ready on a later frame.
         g_catalogRequested.store(true, std::memory_order_release);
         return false;
@@ -2450,7 +2637,7 @@ namespace trinity::game
     void Teleport::ClearMarker()
     {
         const uintptr_t ctrl = g_destMarkerController.load(std::memory_order_acquire);
-        if (ctrl >= kMinPointer)
+        if (core::GetGameVersion().revision != 4014 && ctrl >= kMinPointer)
         {
             Write8(ctrl + kOff_DestMarker_Active, 0);
             Write16(ctrl + 0x1ED, 0x300);
@@ -2542,6 +2729,9 @@ namespace trinity::game
         g_pendingDestX.store(destination.x, std::memory_order_relaxed);
         g_pendingDestY.store(destination.y, std::memory_order_relaxed);
         g_pendingDestZ.store(destination.z, std::memory_order_relaxed);
+        g_pendingMarkerX.store(marker.x, std::memory_order_relaxed);
+        g_pendingMarkerY.store(marker.y, std::memory_order_relaxed);
+        g_pendingMarkerZ.store(marker.z, std::memory_order_relaxed);
         g_pendingMarkerAttempts.store(0, std::memory_order_relaxed);
         g_pendingFromMapMarker.store(true, std::memory_order_relaxed);
         g_pendingMarkerNotify.store(true, std::memory_order_relaxed);

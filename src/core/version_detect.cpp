@@ -58,14 +58,31 @@ namespace trinity::core
 
             // TU 2.00.00+: the PE revision moves per title update
             // (1.0.0.2474 = TU 1.18.02, 1.0.0.2625 = TU 2.00.00, 1.0.0.2658 = TU 2.00.01, 1.0.0.2692 = TU 2.00.02, 1.0.0.2760 = TU 2.01.00, 1.0.0.2944 = TU 2.03.00,
-            //  1.0.0.3446 = TU 2.04.02, 1.0.0.3460+ = TU 2.04.03..2.04.08 (PE
-            //  revision has stayed 3576 across 2.04.05-2.04.08 small updates -
-            //  Nov 6 2026 patch notes named 2.04.08 with no engine bump).
-            if (g_versionInfo.revision >= 3460)
+            //  1.0.0.3446 = TU 2.04.02, 1.0.0.3576 = TU 2.04.08,
+            //  1.0.0.4014 = TU 2.07.01 (Steam build 27311695).
+            // A newer PE must not inherit a specific older release label.
+            if (g_versionInfo.revision >= 4014)
+            {
+                g_versionInfo.tu = GameTU::TU_1_18_01_Plus;
+                if (g_versionInfo.revision == 4014)
+                    snprintf(g_versionInfo.displayStr, sizeof(g_versionInfo.displayStr),
+                             "Crimson Desert TU 2.07.01 (Active)");
+                else
+                    snprintf(g_versionInfo.displayStr, sizeof(g_versionInfo.displayStr),
+                             "Crimson Desert PE %s (Unverified TU)", g_versionInfo.rawVersionStr);
+            }
+            else if (g_versionInfo.revision > 3576)
+            {
+                g_versionInfo.tu = GameTU::TU_1_18_01_Plus;
+                snprintf(g_versionInfo.displayStr, sizeof(g_versionInfo.displayStr),
+                         "Crimson Desert PE %s (Unverified TU)", g_versionInfo.rawVersionStr);
+            }
+            else if (g_versionInfo.revision >= 3460)
             {
                 g_versionInfo.tu = GameTU::TU_1_18_01_Plus; // modern layout family
                 snprintf(g_versionInfo.displayStr, sizeof(g_versionInfo.displayStr),
-                         "Crimson Desert TU 2.04.08 (Active)");
+                         g_versionInfo.revision == 3576 ? "Crimson Desert TU 2.04.08 (Active)" :
+                                                        "Crimson Desert TU 2.04.x (Active)");
             }
             else if (g_versionInfo.revision >= 3400)
             {
@@ -123,13 +140,13 @@ namespace trinity::core
             }
             else
             {
-                // Fallback default
-                g_versionInfo.tu = GameTU::TU_1_18_01_Plus;
+                g_versionInfo.tu = GameTU::Unknown;
                 snprintf(g_versionInfo.displayStr, sizeof(g_versionInfo.displayStr),
-                         "Crimson Desert TU 1.18.02 (Active)");
+                         "Crimson Desert PE %s (Unverified TU)", g_versionInfo.rawVersionStr);
             }
 
-            g_versionInfo.isSupported = true;
+            g_versionInfo.isSupported = g_versionInfo.tu != GameTU::Unknown &&
+                (g_versionInfo.revision <= 3576 || g_versionInfo.revision == 4014);
             LOG_OK("version: Game version detected: %s [PE: %s]", g_versionInfo.displayStr, g_versionInfo.rawVersionStr);
         }
     }
@@ -194,6 +211,8 @@ namespace trinity::core
         const GameVersionInfo& info = GetGameVersion();
         if (info.tu == GameTU::TU_1_13 || info.tu == GameTU::TU_1_14 || info.tu == GameTU::TU_1_15 || info.tu == GameTU::TU_1_16)
             return 66; // Legacy bucket type offset 0x42 (66)
+        if (info.revision >= 4014)
+            return info.revision == 4014 ? game::kOff_ItemDef_DefaultStorage_TU207 : 0;
         if (info.revision >= 3400)
             return 0x240; // TU 2.04: ItemDef re-laid out
         if (info.revision >= 2625)

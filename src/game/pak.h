@@ -35,4 +35,7 @@ namespace trinity::game::pak
     // Resolves and caches the game root (the folder that contains the NNNN
     // chunk directories). Safe to call repeatedly. Returns false if not found.
     bool HaveGameRoot();
+
+    // Reads a matching icon from only dlc/dlc_01/0012; base lookup remains first.
+    bool ReadDlcIcon(const char* fileName, std::vector<uint8_t>& out);
 }
