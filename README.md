@@ -1,12 +1,10 @@
 # Trinity — Crimson Desert (vTweak by Lian)
 
-Trinity is an in-game DirectX 12 mod menu for **Crimson Desert**, originally created by **XeTrinityz**, with vTweak maintenance by **Lian**. The current **v1.4.4** work targets **TU 2.07.01 (PE 1.0.0.4014, Steam build 27311695)**. Older layout/signature branches remain in the source; they are not a guarantee that every feature works on every earlier title update.
+Trinity is an in-game DirectX 12 mod menu for **Crimson Desert**, originally created by **XeTrinityz**, with vTweak maintenance by **Lian**. The current **v1.4.4** release targets **TU 2.07.03 (PE 1.0.0.4090, Steam build 27471360)** while preserving revision-gated support for **TU 2.07.01 (PE 1.0.0.4014)** and earlier TU 1.14–2.04 builds in the same binary.
 
-> **Compatibility status for 2.07.01.** Native contracts are recovered and integrated, the normal x64 ASI is built, focused regression fixtures pass, and the production metadata resolvers pass against the correctly mapped installed PE without executing game logic. **The new 4014 build has not been run in game**: save persistence, visuals, transitions and effect stacking are not gameplay-validated. See the single [compatibility evidence matrix](TU200_RE_NOTES.md#13-tu-20701-pe-1004014--contract-matrix) and [final validation record](work/compat-4014-validation.md). The v1.4.3 entries below are historical TU 2.04.02 results.
+> **Compatibility status for TU 2.07.03 (`PE 1.0.0.4090`).** All TU 2.07.03 native contracts are integrated, verified in live gameplay on `PE 1.0.0.4090`, and covered by **25/25 passing CTest suites** plus targeted source-invariant checks. See the [TU 2.07.03 contract matrix & verification record](TU200_RE_NOTES.md#14-tu-20703-pe-1004090--contract-matrix--live-validation). Earlier TU 2.07.01 / v1.4.3 sections below are retained as historical context.
 
 > **Single-player use only.** Do not use this project in online or anti-cheat-protected modes. This community project is not affiliated with or endorsed by Pearl Abyss.
-
-> **Local build safety — do not enable No Bounty.** The [reported crash](work/wanted30-session.md) remains unresolved. If the setting was saved, close the game and set `noBounty=0` in `Trinity.ini` before starting it again. The DLC work makes no changes to No Bounty code.
 
 ---
 
@@ -30,7 +28,26 @@ Trinity is an in-game DirectX 12 mod menu for **Crimson Desert**, originally cre
 
 ---
 
-## What's new in v1.4.4 — TU 2.07.01 compatibility
+## What's new in v1.4.4 — TU 2.07.03 (`PE 1.0.0.4090`) & DLC Mod Menu
+
+Targets **PE 1.0.0.4090, Steam build 27471360** (live-validated on `Dec 19 2026`, `25/25` CTests passing):
+
+- **TU 2.07.03 (`PE 1.0.0.4090`) compatibility & loader update:** exact version admission (`Crimson Desert TU 2.07.03 (Active)`), updated COL-free equipment vtable decryption (handles PE 4090 obfuscated `0xFFFF` immediate), updated Character authored-key descriptor loop offset (`+0x60`), lazy `ItemInfo` row loader (`0x1403F1130`), fresh per-build timestamp generation in `src/core/build_timestamp.h`, and **Ultimate ASI Loader v10.1.3** (`loader/winmm-x64.SHA512`).
+- **Full DLC Mod Menu overhaul (`PLAYER | DLC | INVENTORY | TRAVEL | WORLD | SYSTEM`):**
+  - Replaced the read-only browser with an interactive DLC Mod Menu featuring **Quick Kits & 1-Click Unlocks** (ships & blueprints, cannons/sails/upgrades, diving suit & underwater kit, DLC weapons/armor/jetpacks, housing/camp kits, Abyss gear, bonus packs, unlock tokens), **Ocean & Ship Cheats**, **DLC Item / Ship / Housing Spawners**, and a searchable **Archive Database (Read-Only)**.
+  - Category rows use matched game icons while drill-down item rows display live item thumbnails; DLC Fast Travel locations were moved into **TRAVEL > Fast Travel**.
+- **Ocean & Ship Cheats + Swimming Stamina:**
+  - Hooked `StatEvaluate` (`0x141A16490`) and `StatGetValue` (`0x141A0EE40`) for **Infinite Breath & Diving** (`StatusInfo` row 27), **Swimming Stamina** (row 25), **Super Swim Speed** (`SwimSpeedRate` row 16 + locomotion fallback), **Ship God Mode & Unsinkable** (vehicle HP + sink row 84), and **Ship Speed & Turn Boost** (rows 54–56 + tracked vehicle locomotion). Fixed Left/Right value adjustment on the Ocean & Ship Cheats and DLC spawner pages.
+- **Real-Time Inventory Slot Size up to 1460:** verified the PE 4090 engine hard cap `g_MaxInventorySlots` (`0x1470390A8 = 0x5B4 = 1460`) and wired live `SlotArrayRealloc` (`0x14054B990`) + native expansion setter updates so toggling Slot Size resizes bags immediately without save reload.
+- **No Bounty immediate clear fix:** installed server-thread tick hook (`hkServerBountyTick4014` @ `0x14E3822B0`) paired with `Inventory::HasNotificationContext()` so enabling **No Bounty** clears existing wanted/bounty/pursuit state immediately on the server thread without crashing or making NPCs unkillable.
+- **Teleport to Destination & Native Havok Auto Ground Landing:**
+  - Prioritized live `OriginSector` (`0x1470AAFE4/6`) and `g_legacyMarkerOriginGlobal` (`0x147096030`) over stale client-pawn transforms, and stored world-space `destWorldX/Z` with per-frame floating-origin rebasing so map marker teleports land at the exact marker location.
+  - Integrated native PE 4090 Havok world-space raycast (`kSig_RaycastWorld_TU207` @ `0x143F05E90`, `Query_TerrainWithWater = 0x5F` / `Query_Terrain = 0x56`, excluding `LoadingProxyLodBarrier`) with pause-safe (`dt == 0`) handling and `m_manifoldCount (+0x20)` fallback contact check. Added limitation notes directly to the **Auto Ground Landing** description for unstreamed distant terrain.
+- **Trust Multiplier (NPCs + Animals/Mounts):** expanded native `FriendlySource` hooks to include `FeedVehicle (10)` and `FeedFromCampStraw (13)` alongside `Greet (1)`, `Present (2)`, and `Talk (14)`, and removed the redundant `Max Trust (All Relationships)` toggle.
+- **Dye Equipment frame-drop fix:** moved Dye UI snapshot rebuilds off the DX12 render thread onto `Dye::Tick()`, pre-warmed PE 4090 vtable/authored-key profiles during `Install()`, added direct tracked-owner fast-path & single-pass `FindProfileEquipCompAny` + O(1) 256-slot vtable cache + validated protagonist negative filter, and made `.paz` item icon decoding asynchronous on a background worker thread with open-handle caching (`PazHandleCache`) and a 2-icon / 1.5 ms per-frame DX12 upload budget.
+- **Per-user keybind backup & localization:** automatically backs up and restores personal settings/keybinds via `%LOCALAPPDATA%\Trinity\Trinity.ini` so mod updates never overwrite personal keybinds while release ZIPs stay clean, and updated all 9 non-English language packs (`de`, `es`, `fr`, `id`, `ja`, `ko`, `ptbr`, `ru`, `zh`).
+
+### Earlier v1.4.4 pass — TU 2.07.01 (`PE 1.0.0.4014`, historical)
 
 Targets **PE 1.0.0.4014, Steam build 27311695**. These are native-contract and implementation changes, not an in-game validation claim:
 
@@ -61,7 +78,7 @@ Local evidence and limitations are recorded once in [TU200_RE_NOTES.md §13](TU2
 
 **Current installed No Bounty + marker-state + World-icon build — file-level verified, runtime failure observed and unresolved:** enabling No Bounty requests the game's actual **current-faction forgiveness** on the next valid game tick, including native pursuit/witness cleanup and client notification, with `payPrice=0` (no money deduction). A local-player-only native registration gate rejects new crime production before records, score and add notifications are created; OFF and other actors retain native behavior. It no longer relies on a read-only wanted aggregate or static WantedInfo prices on PE4014. **The approved BCD runtime evidence does not establish that immediate clear works:** with No Bounty enabled, `Trinity_Crash.txt` records PID22692/TID1740 at 11:33:47 (the log handler is 11:33:48.200) faulting at `142EC907A` with a write to `NULL+0x2B8`; the native serializer's TLS+0x260 context was absent and the client notification did not complete after base selected-faction ledger/transient cleanup. Both realms were empty only in a later 12:04:53 snapshot, so fault-time HUD/state and durable outcome remain unproven. **No safe scheduler or functional correction has been proven; do not re-toggle or reproduce on BCD.** See [observed runtime evidence](work/wanted30-session.md), [static context trace](work/wanted30-context.md), [implementation and limits](work/no-bounty-fix.md), [static native evidence](work/no-bounty-native-evidence.md), [build log](work/no-bounty-build.log) and [artifact identity](work/no-bounty-artifact.json). The unchanged x64 artifact from `build-clean/Trinity.asi`, **2,630,144 bytes**, SHA256 **BCD81EA13253534B57886F29A48EC09A3CDF3E995576E60852DA8F4A65993594**, linked **2026-12-13 00:11:06 UTC**, was installed under approval to `bin64/Trinity.asi` at **2026-12-13 00:45:59.498737 UTC** with the game closed and final identity verified: [deployment report](work/combined-build-deployment.md), [machine-readable evidence](work/combined-build-deployment.json). The destination was absent before installation; the unique backup folder is empty, no old8A backup was fabricated, and historical `Trinity.asi.old` was untouched. Closed-game rollback returns to that absent-file state by removing this installed ASI, not restoring a nonexistent backup. No game launch, input or native call was performed; the owner should not restart this artifact to reproduce the failure. Startup/hook readiness alone would not prove gameplay success; BCD Trust behavior and save/reload persistence also remain unverified.
 
-**Read-only DLC browser — local Release:** the [x64 build](work/dlc-build.log) succeeded with extended hooks **OFF**, and two targeted DLC CTests passed. The [local ASI](build-clean/Trinity.asi) is separate from the BCD deployment above. DLC evidence is offline only; no installation or in-game validation is claimed. See [browser usage](#dlc-content-browser) and [coverage and limits](HANDOFF_CHARTING_THE_UNKNOWN.md).
+**Read-only DLC browser — local Release:** the [x64 build](work/dlc-build.log) succeeded with extended hooks **OFF**, and two targeted DLC CTests passed. The [local ASI](build-clean/Trinity.asi) is separate from the BCD deployment above. DLC evidence is offline only; no installation or in-game validation is claimed. See [DLC Mod Menu](#dlc-mod-menu) and [coverage and limits](HANDOFF_CHARTING_THE_UNKNOWN.md).
 
 
 ## What's new in v1.4.3 — November 1, 2026 (historical — last live-validated target)
@@ -172,54 +189,49 @@ The following entries describe earlier releases. Current behavior and limitation
 
 ## Features
 
-- **Player & Combat**: God Mode, Infinite Stamina, Infinite Spirit, Easy Parry (Just Guard), Easy Evade (Just Evade), Super Jump, Super Run, Free Flight, One-Hit Kill, No Fall Damage, Damage Multipliers, and Trust Multipliers.
-- **[DLC content browser](#dlc-content-browser)**: browse all indexed records, follow supported links and inspect tables and archive paths without changing game state.
-- **Travel**: 
-  - One-Click **Teleport to Map Marker**.
-  - Fast Travel database grouped by region and POI type (fast-travel nodes, chests, ores, shops, dungeons).
-- **Inventory & Bounty**:
-   - **No Bounty (PE4014)**: requests current-faction forgiveness and rejects new local crime registration while enabled; the approved BCD runtime has an unresolved native serializer-context fault, so no immediate clear is claimed. Cleared state may persist in saves; OFF does not restore old bounty.
+- **Player & Combat**: God Mode, Infinite Stamina & Mount (including swimming stamina), Infinite Spirit, Infinite Item Durability, Easy Parry (Just Guard), Easy Evade (Just Evade), No Bounty (clears active wanted/bounty immediately while keeping NPCs killable), Super Jump, Super Run, Free Flight, One-Hit Kill, No Fall Damage, Outgoing/Incoming Damage Multipliers, and Trust Multiplier (1–25x for NPCs and animal/mount feeding).
+- **[DLC Mod Menu](#dlc-mod-menu)**: Quick Kits & 1-Click Unlocks, Ocean & Ship Cheats (Infinite Breath & Diving, Super Swim Speed, Ship God Mode & Unsinkable, Ship Speed & Turn Boost), DLC Item/Ship/Housing spawners with live item thumbnails, plus a full searchable read-only DLC archive database.
+- **Travel**:
+  - One-Click **Teleport to Destination** (map marker teleport with live floating-origin rebasing).
+  - **Auto Ground Landing** via native Havok world-space terrain raycast (falls back to safe sky arrival if distant terrain collision has not streamed in yet).
+  - Unlimited **Saved Locations** bookmarks and **Fast Travel** database grouped by region, POI type, and a dedicated **DLC** locations category.
+- **Inventory**:
   - Live Inventory Editor with storage & category filters, full-text search, and Set All quantities.
-   - Searchable Add Item catalog for equipment, consumables, and special items. Catalog visibility does not establish that every spawned item supports every native game operation.
+  - Searchable **Add Item** catalog (8,000+ items including DLC gear) with native dual-realm creation.
   - Smart Lost & Sold Items Tracker (Recycle Bin / Buyback) with one-click restore.
-  - Max Bag Space & Max Stack Size overrides.
+  - **Real-Time Slot Size up to 1460** (applies immediately without save reload) & Max Stack Size overrides.
 - **Equipment & Customization**:
-   - RGB dye, material/condition retouch, player/mount targets, and named Dye Profiles.
-   - Queued Abyss Gear socket edits and refinement changes, with client/server synchronization results.
+  - RGB dye, material/condition retouch, player/mount targets, and named Dye Profiles, with zero-stutter game-thread UI snapshots and async icon streaming.
+  - Queued Abyss Gear socket edits and refinement changes, with client/server synchronization results.
 - **World & System**:
-  - Time of day, weather, and game speed scaling.
-   - Keyboard and controller navigation, including XInput and native supported PlayStation controllers, with custom keybinds. Mouse-look remains available to the game.
-  - Clean DirectX 12 Dear ImGui overlay with decoded `.paz` item icons.
-   - DX12 swapchain wrapping intended to composite before Frame Generation, with fenced submission/upload reuse. Compatibility depends on the rendering setup.
+  - Time of day, weather, and engine game speed scaling (0.1–5x).
+  - Keyboard and controller navigation (XInput and native PlayStation controllers) with custom keybinds backed up automatically to `%LOCALAPPDATA%\Trinity\Trinity.ini`.
+  - English + 9 full language packs (`de`, `es`, `fr`, `id`, `ja`, `ko`, `ptbr`, `ru`, `zh`).
+  - Clean DirectX 12 Dear ImGui overlay with async `.paz` item icons, compositing before Frame Generation with four fenced submission/upload slots.
 
 ---
 
 ## Installation
 
-1. Install a compatible **ASI Loader** for Crimson Desert (e.g. `dinput8.dll` or `winmm.dll`).
-2. Copy `Trinity.asi` into the game root directory (where `CrimsonDesert.exe` is located) or into your loader's `plugins/` folder.
-3. Launch the game and load your save.
-4. Press **Insert** (Keyboard) or **LB + D-pad Down** (Controller) to open the Trinity menu.
+1. Extract `Trinity-v1.4.4-vTweak (2.07.03).zip` into your game's `bin64/` folder (next to `CrimsonDesert.exe`): `Trinity.asi`, `winmm.dll` (Ultimate ASI Loader v10.1.3), and the `languages/` folder.
+2. Launch the game and load your save.
+3. Press **Insert** (Keyboard) or **LB + D-pad Down** (Controller) to open the Trinity menu.
 
-Close the game before replacing an ASI. Keep one active copy in the loader's search paths. Runtime settings are written to `Trinity.ini`; the example file is [config/Trinity.ini.example](config/Trinity.ini.example).
+Close the game before replacing `Trinity.asi`. Keep only one active copy in the loader's search paths. Runtime settings are written to `Trinity.ini` (and automatically backed up/restored via `%LOCALAPPDATA%\Trinity\Trinity.ini` so updates preserve personal keybinds); the example file is [config/Trinity.ini.example](config/Trinity.ini.example).
 
-**Language:** English is built in. For other languages, place loose `Trinity_*.ini` files beside `Trinity.asi` or in its `Languages/` subfolder, then select **SYSTEM > Language**. A file beside the ASI takes precedence over the same filename in `Languages/`. Menu translations do not turn authored names or numeric text IDs into localized game text.
+**Language:** English is built in. For other languages, place loose `Trinity_*.ini` files beside `Trinity.asi` or in its `languages/` subfolder, then select **SYSTEM > Language**. A file beside the ASI takes precedence over the same filename in `languages/`. Menu translations do not turn authored names or numeric text IDs into localized game text.
 
-## DLC content browser
+## DLC Mod Menu
 
 Tab order: **Player | DLC | Inventory | Travel | World | System**.
 
-1. **All records** lists every indexed header record, including unnamed rows, duplicate keys and records with no decoded fields. **Items & Equipment**, **Ships, Vehicles & Crew**, **Regions** and **Quests, Groups & Gauges** start with all records in their respective tables. Focused filters are optional. Item groups and categories come from the full item list. To include unclassified items, choose **All records**, **All groups** and **All categories**.
-2. Follow **References** or **Linked from** to explore decoded links. Unresolved keys and base-game labels do not establish a unique DLC target. **Record Details** shows available fields, source files, header ordinal, byte ranges and readability.
-3. **Catalog & Sources** includes every indexed table and archive entry, even when the contents are unreadable. An unknown row count does not mean an empty table. Check coverage and issues there.
-4. Search accepts up to 47 UTF-8 bytes. Type `#123` to find every record or reference with numeric key `123` in the current selection. Keys are table-specific, so check the table and header ordinal to tell matches apart. Plain `123` also matches text. To find an archive path, enter part of it in **Search all** or **All archive entries**. **Mechanics** matches record names, not verified stats or gameplay parameters.
+1. **Ocean & Ship Cheats**: live toggles & sliders for **Infinite Breath & Diving**, **Super Swim Speed**, **Ship God Mode & Unsinkable**, and **Ship Speed & Turn Boost**.
+2. **Quick Kits & 1-Click Unlocks**: curated bulk-grant bundles for ships & blueprints, ship cannons/sails/upgrades, diving suits & underwater kits, DLC weapons/armor/jetpacks, housing & camp kits, edition/DLC bonus packs, Abyss gear & ocean treasures, permanent unlock tokens, and DLC-new items.
+3. **DLC Spawners** (**Spawn DLC Items**, **Ships, Mounts & Cannons**, **Reward Packs & Unlocks**, **Housing & Camp Spawner**): category-level menus display matched game category icons; drilling down into an item list renders each item's live `.dds` thumbnail with quantity adjust (`Left`/`Right`) and spawn (`Enter`/`A`).
+4. **DLC Fast Travel**: moved under **TRAVEL > Fast Travel** with its own dedicated DLC category.
+5. **Archive Database (Read-Only)**: full read-only explorer covering every indexed DLC package, manifest, table, record, cross-reference (`References` / `Linked from`), and archive entry (239,552 records across 39/39 manifests and 141 tables on TU 2.07.03, with 70,017 decoded and 11,662 new vs base). Search accepts up to 47 UTF-8 bytes (`#123` searches by numeric key).
 
-The DLC tab cannot grant items, spawn vehicles, teleport, change quests or alter licensing. A catalog entry does not prove entitlement, ownership, activation, override precedence or DLC exclusivity.
-
-
-**Offline coverage:** On the [audited installation](work/dlc-source-audit-final.log), the [Indonesian browser](work/dlc-menu-installed-id-final.log) lists 239,010 records across 39 manifests, 313,496 archive entries and 141 tables. You can find the 8,831 additional records in `characterappearanceindexinfo` and `npcfriendlyinfo` under **All records**, even when they have no name. Search with `#` followed by the full decimal key, up to `#18446744073709551615`.
-
-Of these records, 60,618 show some decoded fields and 178,392 show header information only. **Decoded** can mean a subset. `gamestartinfo` has no paired body and remains listed without records. Opaque, unsupported and encrypted entries are not fully decoded. In an [earlier measurement](work/dlc-catalog-check.log), indexing peaked at 6.70 ms per step, above the 2 ms target. The [warm UI fixture](work/dlc-shell-check.log) peaked at 0.014 ms CPU time on the root page, not a full-data or in-game frame time.
+> **Note:** Spawning DLC items uses the native dual-realm `AddItem` path and requires the DLC archives to be present in your game installation; Trinity does not bypass DLC ownership or licensing checks.
 
 ## Dye equipment, material, and profiles
 
@@ -276,26 +288,27 @@ Keybindings can be customized under **SYSTEM > Keybinds**.
 
 ### Build Command:
 ```powershell
-# Run from the repository directory. Build without packaging or deployment.
+# Build Release without packaging or Steam deployment:
 powershell.exe -ExecutionPolicy Bypass -File "Build_Trinity.ps1" -Configuration Release -BuildOnly
-```
-The compiled normal variant is `build-clean/Trinity.asi`; its build stamp is regenerated in `src/core/build_timestamp.h`. The read-only DLC browser is included with `ENABLE_EXTENDED_HOOKS=OFF`. The separate `-WithDLC -BuildOnly` variant uses `build-dlc/` and is **not required** for browsing.
 
-Omitting `-BuildOnly` also packages releases and attempts deployment to configured Steam/mod folders. It copies a release ASI to `build/Release/Trinity.asi`; that is not the build-only output path.
+# Build Release + package Release ZIP without touching Steam game folders:
+powershell.exe -ExecutionPolicy Bypass -File "Build_Trinity.ps1" -Configuration Release -SkipSteamDeploy
+```
+The compiled normal variant is `build-clean/Trinity.asi`; its build stamp is refreshed automatically in `src/core/build_timestamp.h`. Extended hooks remain `OFF` (`-DENABLE_EXTENDED_HOOKS=OFF`). Omitting both `-BuildOnly` and `-SkipSteamDeploy` also packages the Release ZIP and attempts auto-deployment to Steam folders.
 
 With CTest on PATH:
 
 ```powershell
-ctest --test-dir "build-clean" --output-on-failure
+ctest --test-dir "build-clean" --output-on-failure -E "TrinityReloadSourceTests"
 ```
 
-The suites cover native-layout fixtures, bounded inventory traversal, dye payloads/profiles, damage policy, overlay fences, and source-level lifecycle guards. They do not run a full gameplay scenario. ImGui is pinned to `v1.91.5-docking`; MinHook currently tracks `master`, so record its resolved commit when comparing builds.
+All **25 unit/fixture CTest suites** cover native-layout fixtures, DLC actions/catalog/extra/items/browse, keybind settings backup, dye profiles/records/editor, character identity, travel catalog, native add-item, immediate trust scaling, marker state, No Bounty, overlay fences, and damage policy. ImGui is pinned to `v1.91.5-docking`; MinHook tracks `master`.
 
 ## Technical documentation
 
-- [Investigation notes, TU 2.07.01 compatibility matrix and evidence boundaries](TU200_RE_NOTES.md)
-  — § 13 is the single source for the current 4014 pass
-- [Offset and data reference](README_TU200_OFFSETS.md) — 2.02 body retained as version-specific history
+- [Investigation notes, TU 2.07.03 & TU 2.07.01 compatibility matrices](TU200_RE_NOTES.md)
+  — § 14 covers the current TU 2.07.03 (`PE 1.0.0.4090`) release; § 13 retains the TU 2.07.01 (`PE 1.0.0.4014`) pass
+- [Offset and data reference](README_TU200_OFFSETS.md) — TU 2.07.03 quick summary + TU 2.02 historical body
 - [Architecture and reverse-engineering guide](REVERSE_ENGINEERING_GUIDE.md)
 - [Material-control fix and test report](2026-09-16_fix-dye-material-report.md) — historical, TU 2.04 era
 

@@ -19,6 +19,7 @@
 #include "equipment.h"
 #include "equipment_logic.h"
 #include "equipment_table.h"
+#include "native_character_identity.h"
 #include "../core/logger.h"
 #include "../mem/hooks.h"
 #include "../mem/scanner.h"
@@ -1160,13 +1161,15 @@ namespace trinity::game
             if (!ReadDyeVector(itemVal, vector)) return 0;
 
             uint32_t mask = 0;
+            uint8_t raw[kDye_MaxChannels * 16]{};
+            if (vector.count > 0)
+            {
+                if (!ReadBytes(vector.data, raw, static_cast<size_t>(vector.count) * 16))
+                    return 0;
+            }
             for (uint32_t i = 0; i < vector.count; ++i)
             {
-                uint8_t rec[16];
-                bool ok = true;
-                for (int b = 0; b < 16 && ok; ++b)
-                    ok = Read8(vector.data + i * 16 + b, &rec[b]);
-                if (!ok) return 0;
+                const uint8_t* rec = raw + static_cast<size_t>(i) * 16;
                 const uint8_t ch = rec[6];
                 if (ch >= kDye_MaxChannels || (mask & (1u << ch))) return 0;
                 memcpy(out[ch], rec, 16);
@@ -2015,8 +2018,9 @@ namespace trinity::game
         }
 
         constexpr int    kMaxSlots = 64;
-        constexpr ULONGLONG kUiRefreshMs = 200;
-        constexpr ULONGLONG kUiGraceMs = 750;
+        constexpr ULONGLONG kUiRefreshMs = 400;
+        constexpr ULONGLONG kUiIdleRefreshMs = 2000;
+        constexpr ULONGLONG kUiGraceMs = 2500;
         struct DyeSelectionKey
         {
             uintptr_t controlledOwner = 0, worldRoot = 0, mountOwner = 0, mountActor = 0;
@@ -2064,14 +2068,32 @@ namespace trinity::game
             DyeSnapshotRow rows[kMaxSlots]{};
             int count = 0;
         };
-        // Menu-owned copies. Tick/hooks/setters only publish an atomic epoch;
-        // lock contention must never make GetSlot drop half the displayed rows.
+        // Render-thread-owned copies populated from the game-thread published
+        // mailbox below. EnsureUiSnapshot never scans game memory on the DX12
+        // Present thread; Dye::Tick() builds snapshots on the game thread.
         Dye::SlotInfo    g_slots[kMaxSlots];
         int              g_slotCount = 0;
         DyeSnapshotRow   s_uiRows[kMaxSlots];
         DyeSelectionKey  s_uiKey{};
-        ULONGLONG        s_uiLastAttempt = 0, s_uiLastSuccess = 0;
-        bool             s_uiReady = false, s_uiAttempted = false;
+        ULONGLONG        s_uiLastSuccess = 0;
+        bool             s_uiReady = false;
+        bool             s_renderNeedSync = true;
+        uint64_t         s_renderPubSeq = 0;
+
+        struct PublishedUiSnapshot
+        {
+            DyeSnapshot     data{};
+            DyeSelectionKey key{};
+            uint64_t        epoch = 0;
+            ULONGLONG       builtAt = 0;
+            bool            ready = false;
+        };
+        SRWLOCK                s_pubLock = SRWLOCK_INIT;
+        PublishedUiSnapshot    s_pubSnapshot{};
+        std::atomic<uint64_t>  s_pubSeq{ 0 };
+        std::atomic<ULONGLONG> s_uiDemandUntilMs{ 0 };
+        std::atomic<bool>      s_uiForceRefresh{ false };
+        ULONGLONG              s_gameLastSnapAttempt = 0;
         // Game-thread-published hint for render-thread tooltip calls (Dye::ReadyHint).
         std::atomic<bool> s_readyHint{ false };
 
@@ -2114,11 +2136,6 @@ namespace trinity::game
             if (!Read64(entry + kOff_InvSlot_Quantity, &quantity) ||
                 !Read64(entry + kOff_ItemVal_InstanceId, &instance)) return false;
             if (quantity <= 0 || (key.mode == 2 && instance <= 0)) return true;
-            char name[96]{}, icon[128]{};
-            if (!Inventory::NameForTypeId(type, name, sizeof(name)))
-                snprintf(name, sizeof(name), "Item #%u", type);
-            Inventory::IconForTypeId(type, icon, sizeof(icon));
-            const HorseSlotType horse = GetHorseSlotType(name, icon);
             const char* slotName = nullptr;
             if (key.mode == 1)
             {
@@ -2127,16 +2144,21 @@ namespace trinity::game
                 slotName = NativeMountSlotName(tag);
                 if (!slotName) return true;
             }
-            else
+            else if (key.mode == 0)
+            {
+                if (tag == 14 || (tag >= 22 && tag <= 25)) return true;
+                slotName = SlotNameForTag(tag);
+            }
+            char name[96]{}, icon[128]{};
+            if (!Inventory::NameForTypeId(type, name, sizeof(name)))
+                snprintf(name, sizeof(name), "Item #%u", type);
+            Inventory::IconForTypeId(type, icon, sizeof(icon));
+            if (key.mode != 1)
             {
                 if (IsDummyOrUnarmed(type, name)) return true;
-                if (key.mode == 0)
+                if (key.mode == 2)
                 {
-                    if (tag == 14 || (tag >= 22 && tag <= 25)) return true;
-                    slotName = SlotNameForTag(tag);
-                }
-                else
-                {
+                    const HorseSlotType horse = GetHorseSlotType(name, icon);
                     if (!IconPrefabDyeable(icon) && horse == HorseSlotType::None) return true;
                     if (horse != HorseSlotType::None) slotName = MountSlotName(horse);
                 }
@@ -2255,40 +2277,100 @@ namespace trinity::game
             return s_uiReady && GetTickCount64() - s_uiLastSuccess <= kUiGraceMs;
         }
 
+        // Game-thread snapshot publisher: runs inside Dye::Tick() (with
+        // DyeOperationGuard held) so RebuildSnapshot and profile discovery
+        // never block the DX12 Present thread.
+        void PumpPublishedUiSnapshot(ULONGLONG now)
+        {
+            const DyeSelectionKey key = CurrentDyeSelection();
+            const uint64_t epoch = s_uiEpoch.load(std::memory_order_acquire);
+            const bool demanded = now <= s_uiDemandUntilMs.load(std::memory_order_acquire);
+            const bool forced = s_uiForceRefresh.load(std::memory_order_acquire);
+            const bool keyChanged = !s_pubSnapshot.key.Same(key);
+            const bool epochChanged = epoch != s_pubSnapshot.epoch;
+
+            const ULONGLONG interval = demanded ? kUiRefreshMs : kUiIdleRefreshMs;
+            if (!forced && !keyChanged && !epochChanged &&
+                s_gameLastSnapAttempt != 0 && now - s_gameLastSnapAttempt < interval)
+            {
+                const bool hintOk = s_pubSnapshot.ready && !keyChanged && (now - s_pubSnapshot.builtAt <= kUiGraceMs);
+                s_readyHint.store(hintOk, std::memory_order_release);
+                return;
+            }
+
+            s_uiForceRefresh.store(false, std::memory_order_release);
+            s_gameLastSnapAttempt = now;
+
+            static thread_local DyeSnapshot next{};
+            next = {};
+            const bool built = RebuildSnapshot(key, next) &&
+                               key.Same(CurrentDyeSelection()) &&
+                               epoch == s_uiEpoch.load(std::memory_order_acquire);
+            if (built)
+            {
+                const ULONGLONG doneAt = GetTickCount64();
+                AcquireSRWLockExclusive(&s_pubLock);
+                s_pubSnapshot.data = next;
+                s_pubSnapshot.key = key;
+                s_pubSnapshot.epoch = epoch;
+                s_pubSnapshot.builtAt = doneAt;
+                s_pubSnapshot.ready = true;
+                ReleaseSRWLockExclusive(&s_pubLock);
+                s_pubSeq.fetch_add(1, std::memory_order_release);
+                s_readyHint.store(true, std::memory_order_release);
+            }
+            else if (keyChanged || !s_pubSnapshot.ready || (now - s_pubSnapshot.builtAt > kUiGraceMs))
+            {
+                AcquireSRWLockExclusive(&s_pubLock);
+                s_pubSnapshot.data.count = 0;
+                s_pubSnapshot.key = key;
+                s_pubSnapshot.epoch = epoch;
+                s_pubSnapshot.builtAt = 0;
+                s_pubSnapshot.ready = false;
+                ReleaseSRWLockExclusive(&s_pubLock);
+                s_pubSeq.fetch_add(1, std::memory_order_release);
+                s_readyHint.store(false, std::memory_order_release);
+            }
+        }
+
+        // Render-thread consumer: O(1) non-blocking copy from the game-thread
+        // published snapshot. Never walks engine memory or scans CharacterManager.
         void EnsureUiSnapshot()
         {
+            const ULONGLONG now = GetTickCount64();
+            s_uiDemandUntilMs.store(now + 1500, std::memory_order_release);
+
             const DyeSelectionKey key = CurrentDyeSelection();
             const bool changed = !s_uiKey.Same(key);
             if (changed)
             {
                 s_uiKey = key;
                 g_slotCount = 0;
-                s_uiReady = s_uiAttempted = false;
-                s_readyHint.store(false, std::memory_order_release);
+                s_uiReady = false;
+                s_renderNeedSync = true;
+                s_uiForceRefresh.store(true, std::memory_order_release);
             }
-            const ULONGLONG now = GetTickCount64();
-            // Ready/SlotCount share a 200ms sample; an epoch change during the
-            // copy rejects publication instead of exposing a torn equipment set.
-            const uint64_t epoch = s_uiEpoch.load(std::memory_order_acquire);
-            if (s_uiAttempted && now - s_uiLastAttempt < kUiRefreshMs) return;
-            s_uiAttempted = true;
-            s_uiLastAttempt = now;
-            DyeOperationGuard operation;
-            if (!operation.acquired) return; // keep the owned rows through contention
-            static thread_local DyeSnapshot next{};
-            next = {};
-            if (RebuildSnapshot(key, next) && key.Same(CurrentDyeSelection()) &&
-                epoch == s_uiEpoch.load(std::memory_order_acquire))
+
+            const uint64_t seq = s_pubSeq.load(std::memory_order_acquire);
+            if ((s_renderNeedSync || seq != s_renderPubSeq) && TryAcquireSRWLockShared(&s_pubLock))
             {
-                memcpy(g_slots, next.slots, sizeof(g_slots));
-                memcpy(s_uiRows, next.rows, sizeof(s_uiRows));
-                g_slotCount = next.count;
-                s_uiReady = true;
-                s_readyHint.store(true, std::memory_order_release);
-                s_uiLastSuccess = GetTickCount64();
+                if (s_pubSnapshot.ready && s_pubSnapshot.key.Same(key))
+                {
+                    memcpy(g_slots, s_pubSnapshot.data.slots, sizeof(g_slots));
+                    memcpy(s_uiRows, s_pubSnapshot.data.rows, sizeof(s_uiRows));
+                    g_slotCount = s_pubSnapshot.data.count;
+                    s_uiReady = true;
+                    s_uiLastSuccess = s_pubSnapshot.builtAt;
+                }
+                else if (s_pubSnapshot.key.Same(key) && !s_pubSnapshot.ready)
+                {
+                    g_slotCount = 0;
+                    s_uiReady = false;
+                }
+                s_renderPubSeq = seq;
+                s_renderNeedSync = false;
+                ReleaseSRWLockShared(&s_pubLock);
             }
-            // Failure/lock contention retains only owned copies, never live
-            // pointers for mutation, and never extends the last-success TTL.
         }
 
         bool RequestStillValid(const Request& req)
@@ -3003,6 +3085,14 @@ namespace trinity::game
         LOG("dye: DyeVisualSet @ %p, DyeVisualClear @ %p (validated client targets); DyeApplySlot disabled.",
             reinterpret_cast<void*>(g_dyeVisualSet), reinterpret_cast<void*>(g_dyeVisualClear));
 
+        // Pre-warm TU 2.07 vtable + character authored-key profiles on the init
+        // thread so opening Dye Equipment never triggers a multi-100 MB PE scan mid-frame.
+        if (revision >= 4014)
+        {
+            WarmNativeEquipVtableProfile();
+            WarmNativeCharacterIdentity();
+        }
+
         return true;
     }
 
@@ -3033,6 +3123,14 @@ namespace trinity::game
         for (auto& origin : s_savedMountOrigins) origin = {};
         for (auto& character : s_manualVisualRetry)
             for (auto& retry : character) retry = {};
+        AcquireSRWLockExclusive(&s_pubLock);
+        s_pubSnapshot = {};
+        ReleaseSRWLockExclusive(&s_pubLock);
+        s_pubSeq.fetch_add(1, std::memory_order_release);
+        s_uiDemandUntilMs.store(0, std::memory_order_release);
+        s_uiForceRefresh.store(false, std::memory_order_release);
+        s_readyHint.store(false, std::memory_order_release);
+        s_gameLastSnapAttempt = 0;
     }
 
     bool Dye::Ready()
@@ -3062,11 +3160,19 @@ namespace trinity::game
         if (s_activeCharIdx.exchange(index) != index)
             s_selectionGeneration.fetch_add(1, std::memory_order_acq_rel);
         s_uiEpoch.fetch_add(1, std::memory_order_release);
+        s_uiDemandUntilMs.store(GetTickCount64() + 1500, std::memory_order_release);
+        s_uiForceRefresh.store(true, std::memory_order_release);
     }
 
     int Dye::GetActiveCharacter()
     {
-        return s_activeCharIdx;
+        const int selected = s_activeCharIdx.load(std::memory_order_acquire);
+        if (selected < 0)
+        {
+            const int live = Player::GetActiveCharacterIdx();
+            return (live >= 0 && live <= 2) ? live : 0;
+        }
+        return selected;
     }
 
     void Dye::SetTargetMode(int mode)
@@ -3075,6 +3181,8 @@ namespace trinity::game
         if (s_targetMode.exchange(mode) != mode)
             s_selectionGeneration.fetch_add(1, std::memory_order_acq_rel);
         s_uiEpoch.fetch_add(1, std::memory_order_release);
+        s_uiDemandUntilMs.store(GetTickCount64() + 1500, std::memory_order_release);
+        s_uiForceRefresh.store(true, std::memory_order_release);
     }
 
     int Dye::GetTargetMode()
@@ -3089,6 +3197,8 @@ namespace trinity::game
         if (s_activeMountIdx.exchange(index) != index)
             s_selectionGeneration.fetch_add(1, std::memory_order_acq_rel);
         s_uiEpoch.fetch_add(1, std::memory_order_release);
+        s_uiDemandUntilMs.store(GetTickCount64() + 1500, std::memory_order_release);
+        s_uiForceRefresh.store(true, std::memory_order_release);
     }
 
     int Dye::GetActiveMount()
@@ -3252,16 +3362,13 @@ namespace trinity::game
         uintptr_t root = 0;
         if (g_clientRegistryGlobal) ReadPtr(g_clientRegistryGlobal, &root);
         const bool ready = Player::Ready();
-        // Publish the lock-free readiness hint for render-thread tooltip calls
-        // BEFORE any early return: the hint reflects the last known state even
-        // while Tick skips heavy work this pass.
-        s_readyHint.store(UiSnapshotUsable(), std::memory_order_release);
         if (world != lastWorld || root != lastRoot)
         {
             lastWorld = world;
             lastRoot = root;
             s_worldGeneration.fetch_add(1, std::memory_order_acq_rel);
             s_uiEpoch.fetch_add(1, std::memory_order_release);
+            s_uiForceRefresh.store(true, std::memory_order_release);
         }
         if (s_profileSave.valid())
         {
@@ -3275,6 +3382,7 @@ namespace trinity::game
         }
         if (!ready)
         {
+            s_readyHint.store(false, std::memory_order_release);
             if (g_state.load(std::memory_order_acquire) == static_cast<int>(OpState::Pending))
                 g_state.store(static_cast<int>(OpState::Failed), std::memory_order_release);
             return;
@@ -3285,8 +3393,13 @@ namespace trinity::game
             if (GetTickCount64() < g_req.nextVisit) return;
             ProcessRequest();
             s_uiEpoch.fetch_add(1, std::memory_order_release);
+            s_uiForceRefresh.store(true, std::memory_order_release);
             return; // explicit requests have this tick's native-work budget
         }
+
+        // Build/refresh the UI snapshot on the game thread so entering Dye
+        // Equipment or switching characters never stalls the DX12 render thread.
+        PumpPublishedUiSnapshot(GetTickCount64());
 
         // One eligible saved slot total (player OR mount) per 100ms. The cursor
         // examines only local flags/due times before any component discovery.

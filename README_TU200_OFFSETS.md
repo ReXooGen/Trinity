@@ -1,20 +1,39 @@
-# Trinity — Title Update 2.02.00 Offset & Data Reference (PE 1.0.0.2850)
+# Trinity — Offset & Data Reference (TU 2.07.03 / PE 1.0.0.4090 + TU 2.02.00 Historical Body)
 
-> **Game Build**: Crimson Desert TU **2.02.00** · PE Revision **`1.0.0.2850`**. This page documents the 2.02 layout and is retained as version-specific history; it is not the current target.
-> **Current target**: TU **2.07.01** (PE **1.0.0.4014**, Steam build 27311695), mod **v1.4.4**. The 4014 compatibility matrix, evidence tiers, and what remains unvalidated live in **[TU200_RE_NOTES.md § 13](TU200_RE_NOTES.md)** — that section is the single source for the 4014 pass and is not duplicated here. The current revision-gated values are in `src/game/offsets.h`.
-> **4014 row fields and names:** the tables below are historical. Current fields are recovered from named native deserializers; `row+0` is numeric, not a string pointer. Authored Item/Character/Scene names are resolved through a separate lowercase-name map before the numeric-key map. The implemented contracts and verification results are centralized in §13.
-> **Revision Ladder** (runtime fingerprint source, `src/core/version_detect.cpp`): `1.0.0.2474` = TU 1.18.02 · `1.0.0.2625` = TU 2.00.00 · `1.0.0.2658` = TU 2.00.01 · `1.0.0.2692` = TU 2.00.02 · `1.0.0.2760` = TU 2.01.00 · **`1.0.0.2850` = TU 2.02.00** · `1.0.0.2944/2976` = TU 2.03.x · `1.0.0.3446` = TU 2.04.02 · `1.0.0.3576` = TU 2.04.08 (gate `>= 3400`) · **`1.0.0.4014` = TU 2.07.01** (current; only the exact revision earns the named label).
-> **Preferred Image Base**: `0x140000000` · PE timestamp **`0x6AA22ABB`** for the 2.02 build this page describes. Addresses below are preferred VAs, not reusable heap pointers.
+> **Current target**: TU **2.07.03** (PE **`1.0.0.4090`**, Steam build `27471360`), mod **v1.4.4**. The complete TU 2.07.03 contract matrix, live runtime VAs, and verification hashes live in **[TU200_RE_NOTES.md § 14](TU200_RE_NOTES.md#14-tu-20703-pe-1004090--contract-matrix--live-validation)**; TU 2.07.01 (`PE 1.0.0.4014`) remains archived in **[§ 13](TU200_RE_NOTES.md#13-tu-20701-pe-1004014--contract-matrix)**. Section 0 below summarizes the active TU 2.07.03 runtime addresses and offsets; sections 1–11 retain the TU 2.02.00 (`PE 1.0.0.2850`, PE timestamp `0x6AA22ABB`) layout as version-specific history.
+> **TU 2.07 row fields and names:** tables in § 1–11 are historical TU 2.02 layouts. On TU 2.07 (`4014` / `4090`), `row+0` is numeric (`u16` / `u32`), not a string pointer. Authored Item/Character/Scene names resolve through a separate lowercase-name descriptor map before the numeric-key map. Revision-gated source constants live in `src/game/offsets.h`.
+> **Revision Ladder** (runtime fingerprint source, `src/core/version_detect.cpp`): `1.0.0.2474` = TU 1.18.02 · `1.0.0.2625` = TU 2.00.00 · `1.0.0.2658` = TU 2.00.01 · `1.0.0.2692` = TU 2.00.02 · `1.0.0.2760` = TU 2.01.00 · `1.0.0.2850` = TU 2.02.00 · `1.0.0.2944/2976` = TU 2.03.x · `1.0.0.3446` = TU 2.04.02 · `1.0.0.3576` = TU 2.04.08 · `1.0.0.4014` = TU 2.07.01 · **`1.0.0.4090` = TU 2.07.03** (current; exact revision admission required).
+> **Preferred Image Base**: `0x140000000`. Addresses below are preferred VAs, never reusable heap pointers.
 >
-> **Updated**: 2026-12-13, mod v1.4.4 — current 4014 native contracts, compiled fixtures and mapped-metadata proof are linked above. The body remains a version-specific historical reference; no September/October artifact hash identifies the current build.
+> **Updated**: 2026-12-19, mod v1.4.4 — live-verified on TU 2.07.03 (`PE 1.0.0.4090`) with **25/25 passing CTest suites** plus targeted Dye/profile invariant checks.
 >
-> **Scanner**: `src/mem/scanner.cpp` primarily selects committed, readable spans with `VirtualQuery`, excluding guard/no-access pages. If no spans are found, a PE-section-header fallback is used. Readable spans can still contain unrelated matching code: a unique AOB is not an ABI or ownership proof.
+> **Scanner**: `src/mem/scanner.cpp` primarily selects committed, readable spans with `VirtualQuery`, excluding guard/no-access pages, with a PE-section-header fallback. A unique AOB is not an ABI or ownership proof.
 >
-> **Current implementation references:** `info_keys.h` supplies collision-safe authored-name → actual-key → numeric-row resolution; `equipment_table.h` supports exact COL-free constructor profiles on 4014 while retaining older primary-COL RTTI; `realm_flags.h` independently snapshots/restores both TLS selector bytes. The normal x64 ASI compiled and eight distinct targeted suites ultimately passed; artifact identity and exact command outcomes are centralized in [§13.4](TU200_RE_NOTES.md#134-verification-record). No in-game validation or installation/deployment is implied.
+> **Current implementation references:** `info_keys.h` (authored-name → actual-key → numeric-row resolution; PE 4090 Character registry loop at `+0x60`), `native_character_identity.h` (reload-validated O(1) NPC negative filter), `equipment_table.h` (COL-free constructor profiles including PE 4090 obfuscated `0xFFFF` immediate + O(1) 256-slot vtable cache), `realm_flags.h` (independent TLS globals `+0x1FB` / heap `+0x20E` snapshot & rollback), `dye.cpp` (game-thread published UI snapshots + `ReadBytes` record copy), `icons.cpp` & `pak.cpp` (async `.paz` icon worker + `PazHandleCache` + 2-icon / 1.5 ms per-frame GPU upload budget).
 
 ---
 
-## 1. Array of Bytes (AOB) signatures and current call sites
+## 0. TU 2.07.03 (`PE 1.0.0.4090`) Quick Reference
+
+Live-resolved preferred VAs (`base = 0x140000000`) and verified structural offsets for the active target (**Steam build `27471360`**, `CrimsonDesert.exe` SHA-256 `0B51531CCD56E3699C6AEE3101171CA3379A506ED5857308C35D35FB7859FE1E`):
+
+| Subsystem | Symbol / Role | PE `1.0.0.4090` VA / Offset | Notes |
+|---|---|---|---|
+| **TLS Realm** | `kTls_RealmGlobals_TU207` / `kTls_RealmHeap_TU207` | `+0x1FB` / `+0x20E` | Independently snapshotted & restored (`realm_flags.h`) |
+| **Player / Combat** | `stat-commit` / `damage-apply` / `just-window-eval` | `0x14B36FA70` / `0x141A0F930` / `0x1409E1760` | CharManager resolved via 8/9 consensus anchors |
+| **Ocean & Ship Stats** | `kSig_StatEvaluate_TU207` / `kSig_StatGetValue_TU207` | `0x141A16490` / `0x141A0EE40` | Rows: `16` SwimSpeedRate, `25` Stamina, `27` Breath, `54–56` Ship speed/turn, `84` Ship sink |
+| **No Bounty** | `hkServerBountyTick4014` (`ServerBountyComponent::vtable+0x140`) | `0x14E3822B0` | Runs forgiveness (`payPrice=0`) on server thread when `HasNotificationContext()` is true |
+| **Trust Multiplier** | `FriendlySource` immediate hooks (`friendly.cpp`) | `0x141D69B23` | Admits `Greet(1)`, `Present(2)`, `FeedVehicle(10)`, `FeedFromCampStraw(13)`, `Talk(14)` |
+| **Inventory** | Native `AddItem` recipe / `ItemInfo` lazy loader / core global | `0x142FA6342` / `0x1403F1130` / `0x1470AA5B0` | Anchor `0x1403C1BA0`; `ItemInfo` buckets `+0x248/+0x24A`, slot stride `0xC8` |
+| **Real-Time Slot Size** | `SlotArrayRealloc` / `g_MaxInventorySlots` | `0x14054B990` / `0x1470390A8` (`0x5B4 = 1460`) | Live realloc + native expansion setter up to engine ceiling `1460` |
+| **Equipment & Dye** | Client registry / batch / upsert / visual set / clear / refresh | `0x1470AA5A8` / `0x140B30D10` / `0x142783710` / `0x140B317E0` / `0x140B32FD0` / `0x140B31360` | Installed table `comp+0xA0`, stride `0xD0`, tag `+0xC8`; COL-free vtable profile |
+| **Teleport & Raycast** | `destUI` / dispatcher / legacy origin / `OriginSector` | `0x1470AA608` / `0x14106A08F` / `0x147096030` / `0x1470AAFD8` (`secX +0xC`, `secZ +0xE`) | `kOff_MoveComp_MoveOwner_TU207 = 0x2D0` |
+| **Auto Ground Landing** | `kSig_RaycastWorld_TU207` / Havok world global | `0x143F05E90` / `0x146EBC180` | `Query_TerrainWithWater=0x5F`, `Query_Terrain=0x56`, excludes `LoadingProxyLodBarrier`, `m_manifoldCount` `+0x20` |
+| **World** | `FrameTimerUpdate` / `EnvManager` global | `0x140C8B030` / `0x146FC1AE8` | Raw cloud/wind nodes and render-sun clamp remain disabled |
+
+---
+
+## 1. Array of Bytes (AOB) signatures and current call sites (TU 2.02 Historical)
 
 The cross-version scan counts below are historical audit observations, not a new full-image scan performed for this documentation update. Recent source and live-log corrections take precedence where older notes disagree.
 
@@ -197,6 +216,10 @@ Named profiles use `Trinity_DyeProfiles.dat`: magic `TRDYPR01`, 300 bytes per pr
 
 Client registry: `*global → root+0x38 → registry+8 → map`. Map bucket count +0x88, bucket array +0x98, node-pointer array +0xA0. Bucket stride **0x100**, up to 31 `{u32 key,u32 index}` pairs at +8; node+4 repeats key, node+8 is owner. Validate the current pair/index/node/owner binding, not just a readable cached owner. On TU 2.02 **owner+0x50 is an entity ID, not a protagonist index**.
 
-## 12. Performance diagnostics
+## 12. Performance diagnostics & frame-time isolation
 
-`perfLogging=0` by default; enable through SYSTEM → Performance Diagnostics. Ten-second reports show per-subsystem **maximum measured invocation time**, emitted when a maximum reaches 2 ms. They are not frame averages and their columns must not be summed. The overlay uses four independently fenced submission/upload slots (`overlay_sync.h`); synchronization fixture success is not validation of every Frame Generation/HDR setup.
+`perfLogging=0` by default; enable through **SYSTEM → Performance Diagnostics**. Ten-second reports show per-subsystem **maximum measured invocation time**, emitted when a maximum reaches 2 ms. They are not frame averages and their columns must not be summed. The overlay uses four independently fenced submission/upload slots (`overlay_sync.h`).
+
+On v1.4.4 (TU 2.07.03), two additional render-thread bottlenecks were eliminated:
+- **Dye UI snapshots (`dye.cpp`)**: `PumpPublishedUiSnapshot()` runs on the game thread (`Dye::Tick()`) and publishes into an `SRWLOCK` mailbox; `Dye::Ready()` / `Dye::SlotCount()` only copy pre-built rows non-blockingly (`< 1 µs`) on the DX12 render thread. Profile discovery skips unused `Core` cells on `revision >= 2800`, checks `world.trackedOwner[index]` via direct pointer equality first (`~3 µs`), and uses single-pass `FindProfileEquipCompAny()` + a 256-slot O(1) vtable cache + validated protagonist negative filter.
+- **Async item icon streaming (`icons.cpp`, `pak.cpp`)**: `.paz` reads (backed by a 16-handle `PazHandleCache`) and LZ4 decompression run on a dedicated background worker thread; the render thread uploads at most **2 decoded icons / 1.5 ms per frame** into DX12 textures.

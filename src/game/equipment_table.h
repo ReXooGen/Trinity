@@ -228,6 +228,24 @@ namespace trinity::game
         return ReadNativeEquipKind(comp, image, imageSize, ResolveNativeEquipVtableProfile(image, imageSize));
     }
 
+    inline const NativeEquipVtableProfile& CachedNativeEquipVtableProfile(uintptr_t image, size_t imageSize)
+    {
+        static const NativeEquipVtableProfile profile = ResolveNativeEquipVtableProfile(image, imageSize);
+        return profile;
+    }
+
+    inline void WarmNativeEquipVtableProfile()
+    {
+        static const uintptr_t image = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        static const uint32_t imageSize = [] {
+            uint32_t peOffset = 0, size = 0;
+            if (mem::Read32(image + 0x3C, &peOffset) && peOffset <= 0x1000)
+                mem::Read32(image + peOffset + 24 + 56, &size);
+            return size;
+        }();
+        (void)CachedNativeEquipVtableProfile(image, imageSize);
+    }
+
     inline NativeEquipKind GetNativeEquipKind(uintptr_t comp)
     {
         static const uintptr_t image = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -238,26 +256,27 @@ namespace trinity::game
             return size;
         }();
         uintptr_t vt = 0;
-        if (!IsEquipmentPointer(comp) || !mem::ReadPtr(comp, &vt) || vt < image || vt-image >= imageSize)
+        if (!IsEquipmentPointer(comp) || !mem::ReadPtr(comp, &vt) || vt < image || vt - image >= imageSize)
             return NativeEquipKind::Unknown;
         // Only immutable module RTTI is cached. Heap owners are checked every use.
         struct ClassCache { uintptr_t vt; NativeEquipKind kind; };
-        static thread_local ClassCache cache[32]{};
-        static thread_local unsigned next = 0;
+        static thread_local ClassCache cache[256]{};
+        const size_t slot = ((vt >> 3) ^ (vt >> 11)) & 255u;
         NativeEquipKind kind = NativeEquipKind::Unknown;
-        bool found = false;
-        for (const auto& entry : cache)
-            if (entry.vt == vt) { kind = entry.kind; found = true; break; }
-        if (!found)
+        if (cache[slot].vt == vt)
         {
-            kind = ReadEquipVtableKind(vt, image, imageSize);
-            if (kind == NativeEquipKind::Unknown)
-            {
-                // Only constructor/code-derived module metadata is cached, never heap state.
-                static const NativeEquipVtableProfile profile = ResolveNativeEquipVtableProfile(image, imageSize);
+            kind = cache[slot].kind;
+        }
+        else
+        {
+            // Fast path on COL-free builds: 3 pointer comparisons against the
+            // constructor-derived profile, falling back to MSVC RTTI on legacy builds.
+            const NativeEquipVtableProfile& profile = CachedNativeEquipVtableProfile(image, imageSize);
+            if (profile.valid)
                 kind = ReadEquipProfileKind(vt, image, imageSize, profile);
-            }
-            cache[next++ % 32] = { vt, kind };
+            if (kind == NativeEquipKind::Unknown)
+                kind = ReadEquipVtableKind(vt, image, imageSize);
+            cache[slot] = { vt, kind };
         }
         return kind != NativeEquipKind::Unknown && EquipmentOwnerLinked(comp) ? kind : NativeEquipKind::Unknown;
     }

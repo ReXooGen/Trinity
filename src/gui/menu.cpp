@@ -444,8 +444,9 @@ namespace trinity::gui
             }
             else
             {
-                int dyeChar = game::Dye::GetActiveCharacter();
-                if (dyeChar > 0)
+                const int dyeChar = game::Dye::GetActiveCharacter();
+                const int liveChar = game::Player::GetActiveCharacterIdx();
+                if (liveChar >= 0 && dyeChar != liveChar)
                     ui::Option(LOC("Character not loaded"),
                                LOC("This companion is not currently loaded in memory."));
                 else

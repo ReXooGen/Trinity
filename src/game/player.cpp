@@ -2656,6 +2656,8 @@ namespace trinity::game
         }
     }
 
+    static uintptr_t ResolveCoreGlobal();
+
     // --- Public Player Subsystem Implementation ----------------------------
     bool Player::Install()
     {
@@ -2670,6 +2672,10 @@ namespace trinity::game
         {
             LOG_ERR("player: char-manager global NOT FOUND (no anchor matched).");
         }
+        // Pre-resolve the legacy core global on the init thread so the first
+        // profile discovery never stalls the render or game thread with a full PE scan.
+        if (core::GetGameVersion().revision < 2800)
+            (void)ResolveCoreGlobal();
 
         const State& st = State::Get();
         bool hasSuperGlide = (GetModuleHandleW(L"SuperGlide.asi") != nullptr) ||
@@ -3039,6 +3045,10 @@ namespace trinity::game
 
     static uintptr_t ResolveCoreGlobal()
     {
+        // On TU 2.02+ (revision >= 2800), NativeProfileParty is disabled and
+        // CoreCell/CoreProfileCell candidates are always discarded. Skip the
+        // expensive full-image pattern scan completely on modern builds.
+        if (core::GetGameVersion().revision >= 2800) return 0;
         // Called only by the nonblocking profile worker below. A missing
         // signature must not turn a negative profile lookup into an image scan.
         static uintptr_t s_coreGlobal = 0;
@@ -3078,13 +3088,15 @@ namespace trinity::game
             NativeProfileParty(inner) : -1;
     }
 
-    static uintptr_t FindProfileEquipComp(uintptr_t root, int index)
+    static uintptr_t FindProfileEquipComp(uintptr_t root, int index, int* outIdentity = nullptr)
     {
+        if (outIdentity) *outIdentity = -1;
         if (!IsEquipmentPointer(root) || index < 0 || index >= kMaxPartyPlayers) return 0;
 
-        auto checkComp = [index](uintptr_t comp) -> bool {
+        auto checkComp = [index, outIdentity](uintptr_t comp) -> bool {
             if (!ReadNativeEquipmentTable(comp).valid) return false;
             const int identity = Inventory::IdentifyCharacterFromComp(comp);
+            if (outIdentity) *outIdentity = identity;
             // The profile/tracked root already establishes the character.
             return identity < 0 || identity == index;
         };
@@ -3112,6 +3124,55 @@ namespace trinity::game
             {
                 if (ReadPtr(sub + kOff_Sub_EquipComp, &comp) && checkComp(comp))
                     return comp;
+            }
+        }
+        return 0;
+    }
+
+    // Single-pass protagonist discovery on a party-less CharacterManager actor.
+    // Walks the fixed native routes once and runs IdentifyCharacterFromComp at
+    // most once per valid equip component (avoiding the 6x repeated NPC work).
+    static uintptr_t FindProfileEquipCompAny(uintptr_t root, int* outIdentity)
+    {
+        if (outIdentity) *outIdentity = -1;
+        if (!IsEquipmentPointer(root)) return 0;
+
+        uintptr_t seen[4]{};
+        int nSeen = 0;
+        auto probeComp = [&](uintptr_t comp) -> uintptr_t {
+            if (!IsEquipmentPointer(comp)) return 0;
+            for (int i = 0; i < nSeen; ++i)
+                if (seen[i] == comp) return 0;
+            if (nSeen < 4) seen[nSeen++] = comp;
+            if (!ReadNativeEquipmentTable(comp).valid) return 0;
+            const int id = Inventory::IdentifyCharacterFromComp(comp);
+            if (id >= 0 && id < kMaxPartyPlayers)
+            {
+                if (outIdentity) *outIdentity = id;
+                return comp;
+            }
+            return 0;
+        };
+
+        if (const uintptr_t found = probeComp(root)) return found;
+        uintptr_t comp = 0;
+        if (ReadPtr(root + kOff_Sub_EquipComp, &comp))
+            if (const uintptr_t found = probeComp(comp)) return found;
+
+        uintptr_t sub = 0;
+        if (ReadPtr(root + kOff_Container_Sub, &sub) && IsEquipmentPointer(sub))
+        {
+            if (ReadPtr(sub + kOff_Sub_EquipComp, &comp))
+                if (const uintptr_t found = probeComp(comp)) return found;
+        }
+
+        uintptr_t inner = 0;
+        if (ReadPtr(root + kOff_Owner_Actor, &inner) && IsEquipmentPointer(inner) && inner != root)
+        {
+            if (ReadPtr(inner + kOff_Container_Sub, &sub) && IsEquipmentPointer(sub))
+            {
+                if (ReadPtr(sub + kOff_Sub_EquipComp, &comp))
+                    if (const uintptr_t found = probeComp(comp)) return found;
             }
         }
         return 0;
@@ -3239,10 +3300,11 @@ namespace trinity::game
             // Also re-walk the fixed route: a valid component owned by some
             // other live actor must not survive a changed profile/owner chain.
             uintptr_t nativeOwner = 0;
-            if (FindProfileEquipComp(result.owner, index) != result.comp ||
+            int foundIdentity = -1;
+            if (FindProfileEquipComp(result.owner, index, &foundIdentity) != result.comp ||
                 !ReadPtr(result.comp + kOff_EquipComp_Owner, &nativeOwner) || nativeOwner != result.nativeOwner)
                 return false;
-            if (party < 0 && Inventory::IdentifyCharacterFromComp(result.comp) != index) return false;
+            if (party < 0 && foundIdentity != index) return false;
         }
         else if (party != index) return false;
         result.actor = actor;
@@ -3256,22 +3318,15 @@ namespace trinity::game
         if (index < 0)
         {
             // Classify every party-less manager candidate independently of the
-            // requester. All callers share a scan budget: discarding B while A
-            // scans could otherwise starve B indefinitely.
+            // requester in a single pass. All callers share a scan budget:
+            // discarding B while A scans could otherwise starve B indefinitely.
+            (void)wanted;
             if (candidate.source != ProfileSource::Manager) return;
-            for (int attempt = 0; attempt < kMaxPartyPlayers; ++attempt)
-            {
-                const int probe = (wanted + attempt) % kMaxPartyPlayers;
-                const uintptr_t comp = FindProfileEquipComp(candidate.owner, probe);
-                const int identity = comp ? Inventory::IdentifyCharacterFromComp(comp) : -1;
-                if (identity >= 0 && identity < kMaxPartyPlayers)
-                {
-                    index = identity;
-                    candidate.comp = comp;
-                    break;
-                }
-            }
-            if (index < 0) return;
+            int identity = -1;
+            const uintptr_t comp = FindProfileEquipCompAny(candidate.owner, &identity);
+            if (!comp || identity < 0 || identity >= kMaxPartyPlayers) return;
+            index = identity;
+            candidate.comp = comp;
         }
         if (cache.results[index].comp) return;
         candidate.generation = cache.generation;
@@ -3348,12 +3403,47 @@ namespace trinity::game
         if (result.comp || now < cache.nextScan) return result;
         cache.nextScan = now + kProfileRetryMs;
 
+        const bool modern = core::GetGameVersion().revision >= 2800;
+
+        // Direct tracked-owner fast path: when Player already knows this
+        // character's owner pointer, locate its exact slot in CharacterManager
+        // with a pure pointer-equality check (~2-5 us) instead of scanning
+        // hundreds of NPCs.
+        if (world.count && (world.trackedOwner[index] || world.trackedActor[index]))
+        {
+            const uintptr_t wantOwner = world.trackedOwner[index];
+            const uintptr_t wantActor = world.trackedActor[index];
+            for (uint32_t j = 0; j < world.count; ++j)
+            {
+                uintptr_t entryOwner = 0;
+                if (!ReadPtr(world.data + uintptr_t{8} * j, &entryOwner)) break;
+                if (entryOwner != wantOwner && entryOwner != wantActor) continue;
+                ProfileDiscovery direct{};
+                direct.source = ProfileSource::Manager;
+                direct.manager = world.manager;
+                direct.managerLink = world.managerLink;
+                direct.rootCell = world.manager + kOff_CharMgr_ListData;
+                direct.root = world.data;
+                direct.listIndex = j;
+                direct.ownerCell = world.data + uintptr_t{8} * j;
+                InspectProfileCell(direct, cache, index);
+                if (result.comp)
+                {
+                    if (!ValidateProfileDiscovery(result, cache, index)) result = {};
+                    return result;
+                }
+            }
+        }
+
         // Both native hints count against the SAME budget as the rolling scan.
         unsigned scanned = 0;
-        InspectProfileCell(CoreProfileCell(world, 0x30, 0x50), cache, index);
-        ++scanned;
-        InspectProfileCell(CoreProfileCell(world, 0x00, 0xF0), cache, index);
-        ++scanned;
+        if (!modern)
+        {
+            InspectProfileCell(CoreProfileCell(world, 0x30, 0x50), cache, index);
+            ++scanned;
+            InspectProfileCell(CoreProfileCell(world, 0x00, 0xF0), cache, index);
+            ++scanned;
+        }
 
         auto& cursor = cache.cursor;
         if (cursor.managerData != world.data)
@@ -3361,15 +3451,23 @@ namespace trinity::game
             cursor.managerData = world.data;
             cursor.managerIndex = 0;
         }
-        // Alternate domains so a large manager never starves core profiles,
-        // nor does a missing core profile postpone the manager until next lap.
-        while (!result.comp && scanned < kProfileScanBudget)
+        // On TU 2.02+ (modern), Core cells are always discarded because
+        // NativeProfileParty returns -1, so scan only Manager actors with a
+        // tight 16-actor per-slice cap and 1 s backoff after a full empty lap.
+        const unsigned sliceBudget = modern ? 16u : kProfileScanBudget;
+        bool wrappedManager = false;
+        while (!result.comp && scanned < sliceBudget)
         {
             ProfileDiscovery candidate{};
-            cursor.managerTurn = !cursor.managerTurn;
-            if (cursor.managerTurn && world.count)
+            if (modern)
             {
-                if (cursor.managerIndex >= world.count) cursor.managerIndex = 0;
+                if (!world.count) break;
+                if (cursor.managerIndex >= world.count)
+                {
+                    cursor.managerIndex = 0;
+                    wrappedManager = true;
+                    break;
+                }
                 candidate.source = ProfileSource::Manager;
                 candidate.manager = world.manager;
                 candidate.managerLink = world.managerLink;
@@ -3377,25 +3475,48 @@ namespace trinity::game
                 candidate.root = world.data;
                 candidate.listIndex = cursor.managerIndex++;
                 candidate.ownerCell = world.data + uintptr_t{8} * candidate.listIndex;
+                if (cursor.managerIndex >= world.count)
+                {
+                    cursor.managerIndex = 0;
+                    wrappedManager = true;
+                }
             }
             else
             {
-                if (cursor.coreIndex >= kProfileCoreCells) cursor.coreIndex = 0;
-                const unsigned cell = cursor.coreIndex++;
-                const uintptr_t rootOffset = (cell / (kProfileRootEntries + 1)) * uintptr_t{8};
-                const unsigned entry = cell % (kProfileRootEntries + 1);
-                if (entry) candidate = CoreProfileCell(world, rootOffset, (entry - 1) * uintptr_t{8});
-                else if (world.core)
+                cursor.managerTurn = !cursor.managerTurn;
+                if (cursor.managerTurn && world.count)
                 {
-                    candidate.source = ProfileSource::CoreCell;
-                    candidate.rootCell = world.coreGlobal;
-                    candidate.root = world.core;
-                    candidate.ownerCell = world.core + rootOffset;
+                    if (cursor.managerIndex >= world.count) cursor.managerIndex = 0;
+                    candidate.source = ProfileSource::Manager;
+                    candidate.manager = world.manager;
+                    candidate.managerLink = world.managerLink;
+                    candidate.rootCell = world.manager + kOff_CharMgr_ListData;
+                    candidate.root = world.data;
+                    candidate.listIndex = cursor.managerIndex++;
+                    candidate.ownerCell = world.data + uintptr_t{8} * candidate.listIndex;
+                }
+                else
+                {
+                    if (cursor.coreIndex >= kProfileCoreCells) cursor.coreIndex = 0;
+                    const unsigned cell = cursor.coreIndex++;
+                    const uintptr_t rootOffset = (cell / (kProfileRootEntries + 1)) * uintptr_t{8};
+                    const unsigned entry = cell % (kProfileRootEntries + 1);
+                    if (entry) candidate = CoreProfileCell(world, rootOffset, (entry - 1) * uintptr_t{8});
+                    else if (world.core)
+                    {
+                        candidate.source = ProfileSource::CoreCell;
+                        candidate.rootCell = world.coreGlobal;
+                        candidate.root = world.core;
+                        candidate.ownerCell = world.core + rootOffset;
+                    }
                 }
             }
             ++scanned;
             InspectProfileCell(candidate, cache, index);
+            if (wrappedManager) break;
         }
+        if (!result.comp && wrappedManager)
+            cache.nextScan = now + 1000;
         if (!ValidateProfileDiscovery(result, cache, index)) result = {};
         return result;
     }

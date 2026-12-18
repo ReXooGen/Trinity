@@ -1,13 +1,11 @@
-# Title Update 2.02.00 (PE 1.0.0.2850) Reverse-Engineering Notes
+# Title Update Reverse-Engineering Notes (TU 2.07.03 / TU 2.07.01 / TU 2.04 / TU 2.02)
 
-> **Inspected binary**: TU 2.02.00, PE timestamp `0x6AA22ABB` · **Preferred image base**: `0x140000000`.
+> **Current target**: TU **2.07.03** (PE **`1.0.0.4090`**, Steam build `27471360`) at mod **v1.4.4** — see **[§ 14](#14-tu-20703-pe-1004090--contract-matrix--live-validation)** for the active TU 2.07.03 contract matrix, live runtime VAs, and verification record. **[§ 13](#13-tu-20701-pe-1004014--contract-matrix)** retains the TU 2.07.01 (`PE 1.0.0.4014`) baseline, **[§ 11](#11-title-update-20402-pe-1003446--historical-validation-record)** retains TU 2.04.02 (`PE 1.0.0.3446`), and **§ 1–10** retain TU 2.02.00 (`PE 1.0.0.2850`, PE timestamp `0x6AA22ABB`, preferred image base `0x140000000`). The filename is retained for existing links.
 >
-> **Current target**: TU **2.07.01** (PE **1.0.0.4014**, Steam build 27311695) at mod **v1.4.4** — see **§ 13** for the 4014 compatibility matrix and its evidence boundaries. **§ 11** (TU 2.04.02 / PE 1.0.0.3446, 2026-11-01) is retained as the last live-validated historical record, not the current target. The filename is retained for existing links.
+> **Revision Ladder** (runtime fingerprint source, `src/core/version_detect.cpp`): `1.0.0.2474` = TU 1.18.02 · `1.0.0.2625` = TU 2.00.00 · `1.0.0.2658` = TU 2.00.01 · `1.0.0.2692` = TU 2.00.02 · `1.0.0.2760` = TU 2.01.00 · `1.0.0.2850` = TU 2.02.00 · `1.0.0.2944/2976` = TU 2.03.x · `1.0.0.3446` = TU 2.04.02 · `1.0.0.3576` = TU 2.04.08 · `1.0.0.4014` = TU 2.07.01 · **`1.0.0.4090` = TU 2.07.03** (current; exact revision admission required).  
+> **Updated**: 2026-12-19, mod v1.4.4 — TU 2.07.03 (`PE 1.0.0.4090`) native integration, DLC Mod Menu overhaul, ocean/ship cheats, real-time 1460 Slot Size, server-thread No Bounty clear, native Havok Auto Ground Landing, animal-feeding Trust Multiplier, and Dye Equipment frame-drop fix (**25/25 CTests passing** + live gameplay validation).
 >
-> **Revision Ladder** (runtime fingerprint source, `src/core/version_detect.cpp`): `1.0.0.2474` = TU 1.18.02 · `1.0.0.2625` = TU 2.00.00 · `1.0.0.2658` = TU 2.00.01 · `1.0.0.2692` = TU 2.00.02 · `1.0.0.2760` = TU 2.01.00 · **`1.0.0.2850` = TU 2.02.00** (detected at `revision >= 2800`) · `1.0.0.2944/2976` = TU 2.03.x · `1.0.0.3446` = TU 2.04.02 · `1.0.0.3576` = TU 2.04.08 (gate `>= 3400`) · **`1.0.0.4014` = TU 2.07.01** (current; only the exact revision earns the named label).  
-> **Updated**: 2026-12-13, mod v1.4.4 — 4014 native-contract integration with focused fixtures and mapped-metadata verification. The TU 2.04.02 live-validation record below remains historical.
->
-> **Scanner**: primarily VirtualQuery-based readable committed spans, with a PE-section fallback if no spans are found. A match still needs caller/ABI validation.
+> **Scanner**: primarily `VirtualQuery`-based readable committed spans, with a PE-section fallback if no spans are found. A match still needs caller/ABI validation.
 >
 > **Evidence order**: verified native behavior and current validators/consumers take precedence over historical offsets commentary. Use [the offset reference](README_TU200_OFFSETS.md) and [architecture guide](REVERSE_ENGINEERING_GUIDE.md) together.
 
@@ -338,4 +336,55 @@ The reported Acorn Mace failure was accepted without repeating the game action. 
 Fresh read-only PID5268 evidence also identifies the manager holder as **server** and the old SAVE-labeled holder as **client**. Possessor D0/D8 are Kliff/Damian siblings within each realm, not a realm bridge. The dedicated 4014 create/Slot Size pair requires current manager membership, a live client-registry binding, native Server/Client equipment kinds, exact matching native character identity and holder/container backlinks. The user's enabled Slot Size setting now reaches those same two holders. Authority allocator counter1005590 equals both holders' observed maximum item ID; the client allocator counter is0, explaining why reversing the roles would still reject the issued ID. No live ID was allocated during inspection.
 
 See [full causal/native/fixture report](work/additem-fix.md), [bounded runtime evidence](work/additem-runtime-evidence.md), [allocator evidence](work/additem-allocator-evidence.json), [focused add checks](work/additem-green.log) and [unchanged catalog checks](work/additem-surface-check.log). Native entry points and five-argument bucket ABI were checked statically; fixtures execute production code with deterministic native boundaries, not the game. New-item usability, reconciliation and save/reload persistence remain untested in game; no deployment is implied.
+
+---
+
+## 14. TU 2.07.03 (PE 1.0.0.4090) — contract matrix & live validation
+
+Current target: mod **v1.4.4**, PE **`1.0.0.4090`**, Steam build **`27471360`**, preferred base `0x140000000`; `CrimsonDesert.exe` SHA-256 **`0B51531CCD56E3699C6AEE3101171CA3379A506ED5857308C35D35FB7859FE1E`**. Bundled loader updated to **Ultimate ASI Loader v10.1.3** (`loader/winmm-x64.SHA512`).
+
+### 14.1 Runtime-verified PE `1.0.0.4090` VAs & contracts
+
+All entries below resolved uniquely and executed in live gameplay on `PE 1.0.0.4090` (`Trinity.log`, `Dec 19 2026 02:50:11`):
+
+| Area | Contract / Hook / Global | PE `1.0.0.4090` VA / Value | Evidence & Notes |
+|---|---|---|---|
+| **Version admission** | `DetectVersion()` (`version_detect.cpp`) | `revision == 4090` → `TU 2.07.03 (Active)` | Both `4014` and `4090` admitted explicitly; unknown revisions remain overlay-only |
+| **Character Manager** | `kCharMgrAnchors` | Consensus `8/9` anchors | Live player + all 3 protagonists (`char=0,1,2`) + mounts tracked |
+| **Combat hooks** | `stat-commit` / `damage-apply` / `just-window-eval` | `0x14B36FA70` / `0x141A0F930` / `0x1409E1760` | Easy Parry/Evade, God Mode, Damage Multipliers, OHK active |
+| **Ocean, Diving & Ship stats** | `kSig_StatEvaluate_TU207` / `kSig_StatGetValue_TU207` | `0x141A16490` / `0x141A0EE40` | `StatusInfo` rows: `16` SwimSpeedRate, `25` Stamina (incl. swim), `27` Breath, `54–56` Ship speed/turn, `84` Ship sink |
+| **Server-thread No Bounty** | `hkServerBountyTick4014` (`ServerBountyComponent::vtable+0x140`) | `0x14E3822B0` | Gated by `Inventory::HasNotificationContext()` (`TLS+0x260` serializer present); clears wanted/bounty immediately (`payPrice=0`) and preserves NPC mortality |
+| **Trust Multiplier** | `InstallTrust4014()` (`FriendlySource` @ `0x141D69B23`) | Sources `1, 2, 10, 13, 14` | Admits `Greet (1)`, `Present (2)`, `FeedVehicle (10)`, `FeedFromCampStraw (13)`, `Talk (14)` with native ledger/popup clamp `0–100`; redundant `Max Trust` removed |
+| **Inventory native AddItem** | Recipe / `ItemInfo` lazy loader / core global | `0x142FA6342` / `0x1403F1130` / `0x1470AA5B0` | Core anchor `0x1403C1BA0`; live dual-realm commits confirmed (`native add ... committed in both realms`) |
+| **Real-time Slot Size** | `SlotArrayRealloc` / `g_MaxInventorySlots` | `0x14054B990` / `0x1470390A8` (`0x5B4 = 1460`) | Live bag resize up to engine hard cap `1460` (`24/24` table rows + both holders via `engineSetter=1 err=0`) without save reload |
+| **Equipment vtable & keys** | `ResolveNativeEquipVtableProfile` / `info_keys.h` | Common ctor obfuscated `0xFFFF` + Character loop `+0x60` | PE 4090 obfuscates `mov eax, 0xFFFF` into `mov eax,[rip+const]; xor eax,mask` (verified decrypted `== 0xFFFF`); Character authored-key pointer load sits at `+0x60` |
+| **Dye & Equipment refresh** | Client registry / batch / upsert / visualSet / visualClear / refresh | `0x1470AA5A8` / `0x140B30D10` / `0x142783710` / `0x140B317E0` / `0x140B32FD0` / `0x140B31360` | Live character dye (`applyOk=1 upsertOk=1 visualOk=1`) and dual-realm equipment edits verified |
+| **Teleport origin & marker** | `destUI` / dispatcher / legacy origin / `OriginSector` | `0x1470AA608` / `0x14106A08F` (`ret 0x14106A094`) / `0x147096030` (24 votes) / `0x1470AAFD8` (`secX 0x1470AAFE4`, `secZ 0x1470AAFE6`) | `kOff_MoveComp_MoveOwner_TU207 = 0x2D0`; world-space `destWorldX/Z` rebased each frame with 1-frame rebase-lag guard |
+| **Auto Ground Landing** | `kSig_RaycastWorld_TU207` / Havok world global | `0x143F05E90` / `0x146EBC180` | `Query_TerrainWithWater = 0x5F`, `Query_Terrain = 0x56`, excludes `LoadingProxyLodBarrier`; pause-safe (`dt == 0`) + `m_manifoldCount (+0x20)` contact fallback |
+| **World timer & weather** | `FrameTimerUpdate` / `EnvManager` global | `0x140C8B030` / `0x146FC1AE8` | Raw cloud/wind nodes and render-sun clamp remain deliberately disabled |
+| **DLC Mod Menu & Catalog** | `dlc_menu.cpp`, `dlc_actions.{h,cpp}`, `dlc_extra.{h,cpp}`, `dlc_catalog.{h,cpp}` | `packages=1`, `manifests=39/39`, `tables=141`, `records=239552` | `70,017` decoded, `11,662` new vs base (`baseDiff=1`); Quick Kits, Ocean/Ship Cheats, categorized spawners with drill-down thumbnails, Archive DB, DLC Fast Travel under Travel |
+
+### 14.2 Dye Equipment frame-drop root causes & fixes (`2026-12-19`)
+
+Opening **PLAYER > Dye Equipment** and switching `Character` (`Kliff` / `Damiane` / `Oongka`) previously stalled frames due to four compounding bottlenecks:
+1. **Synchronous render-thread UI snapshots (`dye.cpp`)**: `Dye::Ready()` and `Dye::SlotCount()` invoked `EnsureUiSnapshot()` → `RebuildSnapshot()` directly on the DX12 `Present` thread on menu open, every character switch, and every 200 ms. Fixed by moving snapshot construction into `Dye::Tick()` (`PumpPublishedUiSnapshot()`) with an `SRWLOCK` mailbox consumed non-blockingly (`< 1 µs`) by `EnsureUiSnapshot()`, plus replacing 192× byte-wise `Read8` in `ReadRecords()` with a single `ReadBytes()` call and filtering hidden tags before name/icon lookups.
+2. **Cold PE scans mid-frame (`player.cpp`, `equipment_table.h`, `native_character_identity.h`)**: first-time calls to `ResolveCoreGlobal()`, `ResolveNativeEquipVtableProfile()`, and `info_keys_detail::Profile()` scanned hundreds of MB of `CrimsonDesert.exe` mid-frame. Fixed by skipping `Core` global resolution on `revision >= 2800` (where `CoreCell`/`CoreProfileCell` are unused) and pre-warming `WarmNativeEquipVtableProfile()` + `WarmNativeCharacterIdentity()` on the init thread during `Dye::Install()`.
+3. **6× redundant per-NPC classification in `InspectProfileCell` (`player.cpp`)**: party-less `CharacterManager` NPCs caused `FindProfileEquipComp` + `IdentifyCharacterFromComp` (and 3× `ResolveAuthoredInfoKey` hash walks) to run up to 6× per NPC across 32 NPCs per slice. Fixed via a direct `world.trackedOwner[index]` pointer-equality fast path (`~3 µs`), single-pass `FindProfileEquipCompAny()`, 16-actor modern slice cap with 1000 ms empty-lap backoff, a 256-slot O(1) direct-mapped vtable cache (`equipment_table.h`), and a reload-validated O(1) protagonist negative filter (`native_character_identity.h`) that rejects non-playable NPCs in `< 0.5 µs` while preserving full live `ReadNativeCharacterIdentityWithProfile()` revalidation on positive protagonist matches.
+4. **Synchronous burst `.paz` icon loading on the render thread (`icons.cpp`, `pak.cpp`)**: 10–15 new icons per character triggered synchronous `CreateFileW`/LZ4/`CreateCommittedResource` calls in a single frame. Fixed by moving `.paz` reads + LZ4 decoding onto a background worker thread with a 16-handle LRU `PazHandleCache` (`pak.cpp`), and capping DX12 GPU texture uploads on the render thread to **2 icons / 1.5 ms per frame**.
+
+### 14.3 Verification record (`2026-12-19`)
+
+| Check / Artifact | Observed Result |
+|---|---|
+| Release x64 ASI (`build-clean/Trinity.asi`) | **3,098,624 bytes**, resource `1.4.4.0`, `ENABLE_EXTENDED_HOOKS=OFF`, build stamp **`Dec 19 2026 02:39:46`**, SHA-256 **`7F31F830C231649EE945B48C06BC5056B81DA194B037AE077D90D91B985F9B52`** |
+| Release package | `C:\GABUT\apalah\Release\1.4.4\NexusMods\Trinity-v1.4.4-vTweak (2.07.03).zip` (built with `-SkipSteamDeploy`; bundles `Trinity.asi`, `winmm.dll` v10.1.3, 9 language packs, no personal `Trinity.ini`) |
+| CTest suite (`ctest --test-dir build-clean --output-on-failure -E TrinityReloadSourceTests`) | **25/25 passed (100%, 0 failed)** in `41.14 s` (DLC actions/browse/catalog/extra/items, keybind settings, dye profiles/records/editor, overlay sync, inventory scan/add/native-add/authored-key, equipment table, info table, native info keys, realm flags, socket layout, damage policy, character identity, travel catalog, friendly immediate, marker state, No Bounty) |
+| Targeted `ReloadSourceTests` dye/profile invariants | **5/5 passed** (`test_ui_snapshot_and_background_work_are_bounded`, `test_dye_snapshot_requires_positive_native_wearer`, `test_dye_mirror_and_selection_preserve_target`, `test_both_editors_continue_candidate_search`, `test_mount_detection_shares_native_local_slot_contract`) |
+| Live PE `1.0.0.4090` runtime log (`Trinity.log`) | Clean initialization, DX12 FG swapchain wrap + recreation survival, `%LOCALAPPDATA%\Trinity\Trinity.ini` backup/restore, all hooks installed, real-time 1460 Slot Size, dual-realm AddItem, live Dye + Equipment edits, DLC catalog `39/39` manifests |
+
+### 14.4 Remaining deliberately disabled / known limits
+
+- **Unverified world/pet paths**: render-sun clamp, raw cloud/wind/fog nodes, pet-registration capacity override (`MercenaryInfo` key unverified on PE 4014/4090), and legacy money getters remain fail-closed.
+- **Auto Ground Landing**: if distant destination terrain collision has not streamed into Havok yet, arrival may briefly hover/drop from above before snapping onto solid ground (documented directly in the menu description across all 10 languages).
+- **Kuku Pot retrieval**: remains an unconfirmed edge case for spawned items; compare against naturally obtained controls when reporting.
 

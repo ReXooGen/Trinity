@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -25,10 +26,62 @@ namespace trinity::game::pak
             std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> dirIndex;
         };
 
+        std::mutex g_pakMutex;
         std::wstring g_root;
         bool g_rootResolved = false;
         bool g_rootOk = false;
         std::unordered_map<int, Manifest> g_cache;
+
+        // Small LRU-ish open-handle cache for .paz archives (caller holds g_pakMutex).
+        // Avoids repeated CreateFileW / CloseHandle syscalls (and AV file-open scans)
+        // when reading bursts of icons from the same archive.
+        struct PazHandleCache
+        {
+            struct Entry { std::wstring path; HANDLE handle = INVALID_HANDLE_VALUE; LARGE_INTEGER size{}; };
+            static constexpr size_t kMaxOpen = 16;
+            std::vector<Entry> entries;
+
+            ~PazHandleCache()
+            {
+                for (auto& e : entries)
+                    if (e.handle != INVALID_HANDLE_VALUE) CloseHandle(e.handle);
+            }
+
+            Entry* Acquire(const std::wstring& path)
+            {
+                for (size_t i = 0; i < entries.size(); ++i)
+                {
+                    if (entries[i].path == path)
+                    {
+                        if (i + 1 < entries.size())
+                        {
+                            Entry hit = entries[i];
+                            entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
+                            entries.push_back(std::move(hit));
+                        }
+                        return &entries.back();
+                    }
+                }
+                HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                if (h == INVALID_HANDLE_VALUE) return nullptr;
+                LARGE_INTEGER sz{};
+                if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0)
+                {
+                    CloseHandle(h);
+                    return nullptr;
+                }
+                if (entries.size() >= kMaxOpen)
+                {
+                    if (entries.front().handle != INVALID_HANDLE_VALUE)
+                        CloseHandle(entries.front().handle);
+                    entries.erase(entries.begin());
+                }
+                entries.push_back({ path, h, sz });
+                return &entries.back();
+            }
+        };
+        PazHandleCache g_pazHandles;
 
         bool ChunkPamtExists(const std::wstring& root, int chunk)
         {
@@ -86,16 +139,15 @@ namespace trinity::game::pak
         {
             wchar_t p[MAX_PATH];
             swprintf_s(p, L"%s%04d\\%u.paz", root.c_str(), chunk, static_cast<unsigned>(pazIdx));
-            HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h == INVALID_HANDLE_VALUE) return false;
-            LARGE_INTEGER size{}, at{}; at.QuadPart = offset;
-            const bool valid = GetFileSizeEx(h, &size) && size.QuadPart >= 0 && uint64_t(offset) + len <= uint64_t(size.QuadPart) && SetFilePointerEx(h, at, nullptr, FILE_BEGIN);
-            if (!valid) { CloseHandle(h); return false; }
+            auto* entry = g_pazHandles.Acquire(p);
+            if (!entry) return false;
+            LARGE_INTEGER at{}; at.QuadPart = offset;
+            if (uint64_t(offset) + len > uint64_t(entry->size.QuadPart) ||
+                !SetFilePointerEx(entry->handle, at, nullptr, FILE_BEGIN))
+                return false;
             out.resize(len);
             DWORD got = 0;
-            const bool ok = !len || (::ReadFile(h, out.data(), len, &got, nullptr) && got == len);
-            CloseHandle(h);
-            return ok;
+            return !len || (::ReadFile(entry->handle, out.data(), len, &got, nullptr) && got == len);
         }
 
         const IndexFile* Find(Manifest& m, const char* dirPath, const char* fileName, bool dlc)
@@ -146,6 +198,7 @@ namespace trinity::game::pak
 
     bool HaveGameRoot()
     {
+        std::lock_guard<std::mutex> lock(g_pakMutex);
         ResolveRoot();
         return g_rootOk;
     }
@@ -153,6 +206,7 @@ namespace trinity::game::pak
     bool ReadFile(int chunk, const char* dirPath, const char* fileName,
                   std::vector<uint8_t>& out, bool optional)
     {
+        std::lock_guard<std::mutex> lock(g_pakMutex);
         ResolveRoot();
         if (!g_rootOk) return false;
 
@@ -172,9 +226,12 @@ namespace trinity::game::pak
 
     bool ReadDlcIcon(const char* fileName, std::vector<uint8_t>& out)
     {
-        if (!fileName || strpbrk(fileName, "\\/:") || !HaveGameRoot()) return false;
+        if (!fileName || strpbrk(fileName, "\\/:")) return false;
         const std::string_view name(fileName);
         if (name.size() <= 4 || name.substr(name.size() - 4) != ".dds") return false;
+        std::lock_guard<std::mutex> lock(g_pakMutex);
+        ResolveRoot();
+        if (!g_rootOk) return false;
         struct DlcIconSource
         {
             std::wstring root;

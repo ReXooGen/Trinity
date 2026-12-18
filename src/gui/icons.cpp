@@ -3,11 +3,16 @@
 #include <Windows.h>
 #include <d3d12.h>
 #include <cctype>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../core/logger.h"
@@ -87,13 +92,87 @@ namespace trinity::ui
         bool                         g_ready = false;
 
         // --- Lazily-loaded item icons ---------------------------------------
-        // One texture per icon file, created on first draw and cached for the
-        // session, keyed by the icon's file name (several items share one
-        // icon, so caching by file dedupes the textures). A failed load is
-        // cached too so it is never retried. Render thread only (menu draw +
-        // IconsRecordUploads), no locking.
+        // One texture per icon file, decoded asynchronously on a background I/O
+        // thread and uploaded to DX12 within a tight per-frame budget so opening
+        // Dye Equipment or switching characters never stalls the render thread.
+        // A failed load is cached too so it is never retried.
         struct ItemIcon { Atlas atlas; bool ok = false; };
         std::unordered_map<std::string, ItemIcon> g_itemIcons;
+
+        struct DecodedIcon
+        {
+            std::string          file;
+            std::vector<uint8_t> dds;
+            bool                 found = false;
+        };
+        std::mutex                      g_ioMutex;
+        std::condition_variable         g_ioCv;
+        std::deque<std::string>         g_ioRequests;
+        std::unordered_set<std::string> g_ioPendingSet;
+        std::deque<DecodedIcon>         g_ioCompleted;
+        std::thread                     g_ioThread;
+        bool                            g_ioStop = false;
+        int                             g_lastDrainFrame = -1;
+        LONGLONG                        g_qpcFreq = 0;
+
+        constexpr size_t kMaxQueuedIcons    = 256;
+        constexpr int    kMaxUploadsPerFrame = 2;
+
+        void IconWorkerMain()
+        {
+            for (;;)
+            {
+                std::string file;
+                {
+                    std::unique_lock<std::mutex> lock(g_ioMutex);
+                    g_ioCv.wait(lock, [] { return g_ioStop || !g_ioRequests.empty(); });
+                    if (g_ioStop) break;
+                    file = std::move(g_ioRequests.front());
+                    g_ioRequests.pop_front();
+                }
+
+                std::vector<uint8_t> dds;
+                const bool found =
+                    game::pak::ReadFile(12, "ui/texture/icon", file.c_str(), dds, /*optional=*/true) ||
+                    game::pak::ReadDlcIcon(file.c_str(), dds);
+
+                {
+                    std::lock_guard<std::mutex> lock(g_ioMutex);
+                    if (g_ioStop) break;
+                    g_ioCompleted.push_back({ std::move(file), std::move(dds), found });
+                }
+            }
+        }
+
+        void StartIconWorker()
+        {
+            if (g_ioThread.joinable()) return;
+            LARGE_INTEGER freq{};
+            QueryPerformanceFrequency(&freq);
+            g_qpcFreq = freq.QuadPart > 0 ? freq.QuadPart : 10000000LL;
+            {
+                std::lock_guard<std::mutex> lock(g_ioMutex);
+                g_ioStop = false;
+            }
+            g_ioThread = std::thread(IconWorkerMain);
+        }
+
+        void StopIconWorker()
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_ioMutex);
+                g_ioStop = true;
+            }
+            g_ioCv.notify_all();
+            if (g_ioThread.joinable())
+                g_ioThread.join();
+            std::lock_guard<std::mutex> lock(g_ioMutex);
+            g_ioRequests.clear();
+            g_ioPendingSet.clear();
+            g_ioCompleted.clear();
+            g_ioStop = false;
+            g_lastDrainFrame = -1;
+        }
 
         // Device/heap context kept from IconsInit for the lazy uploads. Slots
         // [g_nextSlot, g_slotCount) are the item-icon budget; when it runs out
@@ -409,6 +488,8 @@ namespace trinity::ui
         g_slotCount = slotCount;
 
         g_ready = (loaded > 0);
+        if (g_ready)
+            StartIconWorker();
     }
 
     void IconsRecordUploads(ID3D12GraphicsCommandList* list)
@@ -447,6 +528,7 @@ namespace trinity::ui
 
     void IconsShutdown()
     {
+        StopIconWorker();
         for (auto& a : g_atlas)
         {
             if (a.tex) { a.tex->Release(); a.tex = nullptr; }
@@ -574,6 +656,68 @@ namespace trinity::ui
                 out[i] = static_cast<char>(tolower(static_cast<unsigned char>(sprite[i])));
             snprintf(out + i, n - i, ".dds");
         }
+        void DrainDecodedIcons()
+        {
+            if (!g_dev || !g_heap) return;
+            const int frame = ImGui::GetCurrentContext() ? ImGui::GetFrameCount() : -1;
+            if (frame >= 0 && frame == g_lastDrainFrame) return;
+            g_lastDrainFrame = frame;
+
+            LARGE_INTEGER start{};
+            QueryPerformanceCounter(&start);
+            const LONGLONG budgetTicks = (g_qpcFreq * 15) / 10000; // ~1.5 ms max per frame
+
+            for (int uploaded = 0; uploaded < kMaxUploadsPerFrame; ++uploaded)
+            {
+                DecodedIcon dec{};
+                {
+                    std::lock_guard<std::mutex> lock(g_ioMutex);
+                    if (g_ioCompleted.empty()) break;
+                    dec = std::move(g_ioCompleted.front());
+                    g_ioCompleted.pop_front();
+                    g_ioPendingSet.erase(dec.file);
+                }
+
+                ItemIcon& ic = g_itemIcons[dec.file];
+                if (!dec.found)
+                {
+                    // Missing icon: cached as permanent miss (no upload budget consumed).
+                    --uploaded;
+                }
+                else if (g_nextSlot < g_slotCount)
+                {
+                    if (UploadDDS(g_dev, g_heap, g_inc, g_nextSlot, dec.dds, ic.atlas))
+                    {
+                        ++g_nextSlot;
+                        ic.ok = true;
+                    }
+                    else
+                    {
+                        char what[160];
+                        DescribeDDS(dec.dds, what, sizeof(what));
+                        LOG_WARN("icons: item icon %s is present but could not be decoded: %s",
+                                 dec.file.c_str(), what);
+                    }
+                }
+                else
+                {
+                    static bool s_warned = false;
+                    if (!s_warned)
+                    {
+                        s_warned = true;
+                        LOG_WARN("icons: item-icon descriptor budget exhausted (%u slots) - "
+                                 "further icons will draw blank for the rest of the session. "
+                                 "Raise kSrvHeapSlots (dx12_hook.cpp) or add eviction.",
+                                 g_slotCount);
+                    }
+                }
+
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                if (now.QuadPart - start.QuadPart >= budgetTicks)
+                    break;
+            }
+        }
     }
 
     bool DrawItemIcon(ImDrawList* dl, const char* sprite, ImVec2 pMin,
@@ -582,56 +726,29 @@ namespace trinity::ui
         if (!g_ready || !dl || !sprite || !sprite[0] || !g_dev)
             return false;
 
+        DrainDecodedIcons();
+
         char file[160];
         IconFileName(sprite, file, sizeof(file));
 
         auto it = g_itemIcons.find(file);
         if (it == g_itemIcons.end())
         {
-            // First request: load from the pak and queue the GPU upload. The
-            // entry is inserted either way so a miss is never retried.
-            ItemIcon& ic = g_itemIcons[file];
             if (g_nextSlot < g_slotCount)
             {
-                // A missing .dds is NORMAL and says nothing is wrong: the item
-                // table names a sprite for thousands of items and plenty are
-                // simply not shipped (placeholders like "CreateIcon", cut
-                // content). The row just draws without an icon. Only shout when
-                // the file EXISTS and we could not decode it - that is our bug,
-                // not the game's data (it is how the BC1-rejected-as-BC3 bug
-                // surfaced: "failed to load" with no pak error to explain it).
-                std::vector<uint8_t> dds;
-                if (!game::pak::ReadFile(12, "ui/texture/icon", file, dds, /*optional=*/true) &&
-                    !game::pak::ReadDlcIcon(file, dds))
+                bool wake = false;
                 {
-                    // no icon for this item - nothing to report
+                    std::lock_guard<std::mutex> lock(g_ioMutex);
+                    if (g_ioPendingSet.size() < kMaxQueuedIcons &&
+                        g_ioPendingSet.insert(file).second)
+                    {
+                        g_ioRequests.emplace_back(file);
+                        wake = true;
+                    }
                 }
-                else if (UploadDDS(g_dev, g_heap, g_inc, g_nextSlot, dds, ic.atlas))
-                {
-                    ++g_nextSlot;
-                    ic.ok = true;
-                }
-                else
-                {
-                    char what[160];
-                    DescribeDDS(dds, what, sizeof(what));
-                    LOG_WARN("icons: item icon %s is present but could not be decoded: %s",
-                             file, what);
-                }
+                if (wake) g_ioCv.notify_one();
             }
-            else
-            {
-                static bool s_warned = false;
-                if (!s_warned)
-                {
-                    s_warned = true;
-                    LOG_WARN("icons: item-icon descriptor budget exhausted (%u slots) - "
-                             "further icons will draw blank for the rest of the session. "
-                             "Raise kSrvHeapSlots (dx12_hook.cpp) or add eviction.",
-                             g_slotCount);
-                }
-            }
-            it = g_itemIcons.find(file);
+            return false;
         }
 
         if (!it->second.ok)

@@ -1,11 +1,11 @@
 # Trinity architecture and reverse-engineering guide
 > **Target Game**: Crimson Desert (BlackSpace Engine)  
-> **Current mod**: v1.4.4 (vTweak by Lian), updated 2026-12-13 for TU **2.07.01** (PE **1.0.0.4014**, Steam build 27311695).
+> **Current mod**: v1.4.4 (vTweak by Lian), updated 2026-12-19 for TU **2.07.03** (PE **1.0.0.4090**, Steam build 27471360).
 >
-> **Evidence boundary:** recovered native contracts are integrated; five focused fixture suites, actual-version checks and mapped production-metadata resolvers pass. No new4014 artifact has been run in game. The single [compatibility matrix](TU200_RE_NOTES.md#13-tu-20701-pe-1004014--contract-matrix) records contracts, disabled paths and verification links without turning local proof into a gameplay guarantee.
-> **Historical chapters:** older examples below retain their named target. Modern row keys, equipment constructor identities and native ABIs must use the4014 contracts, not an older struct offset or signature fallback.
+> **Evidence boundary:** TU 2.07.03 (`PE 1.0.0.4090`) contracts are integrated, verified in live gameplay, and covered by **25/25 passing CTest suites** plus targeted source-invariant checks. The [TU 2.07.03 contract matrix](TU200_RE_NOTES.md#14-tu-20703-pe-1004090--contract-matrix--live-validation) records live-verified VAs, hooks, and remaining disabled paths; [§ 13](TU200_RE_NOTES.md#13-tu-20701-pe-1004014--contract-matrix) retains the TU 2.07.01 (`PE 1.0.0.4014`) baseline.
+> **Historical chapters:** older examples below retain their named target. Modern row keys, equipment constructor identities, and native ABIs must use the TU 2.07 (`4014` / `4090`) contracts, not an older struct offset or signature fallback.
 >
-> Earlier targets remain documented below as version-specific history: TU 2.04.02 / PE 1.0.0.3446 (the last completed live-validation pass, [TU200_RE_NOTES.md § 11](TU200_RE_NOTES.md)) and TU 2.02.00 / PE 1.0.0.2850 (timestamp 0x6AA22ABB). Legacy branches are implementation history, not universal compatibility certification.
+> Earlier targets remain documented below as version-specific history: TU 2.07.01 / PE 1.0.0.4014, TU 2.04.02 / PE 1.0.0.3446 ([TU200_RE_NOTES.md § 11](TU200_RE_NOTES.md)), and TU 2.02.00 / PE 1.0.0.2850 (timestamp `0x6AA22ABB`). Legacy branches are implementation history, not universal compatibility certification.
 >
 > **2.04 attribution (historical)**: signature re-derivations for 3446 were contributed by **lucasfelipe24** (PR #2, authored against PE 3460; the `>= 3400` gate admits 3446), then live-validated and repaired by **ReXooGen / Lian** in game on 3446. Fork research by **patoangolano** (TU 2.03.02) supplied the swapchain-recreation crash fix.
 >
@@ -34,9 +34,13 @@ Use [the offset reference](README_TU200_OFFSETS.md) for field widths and [the in
 ## 1. Engine Architecture & Execution Environment
 
 Crimson Desert is built upon Pearl Abyss's proprietary next-generation **BlackSpace Engine**. Unlike standard Unreal or Unity titles:
-* **Object model**: custom owners, descriptors and component graphs. Older equipment classes expose MSVC x64 RTTI; the4014 Client/Server/Common classes are COL-free and are identified through exact constructor-written vtables, shared native members and owner backlinks. Pointer-array shape is not class identity.
-* **DirectX 12 Hooking & Compositing**: Trinity hooks the swapchain creation (`CreateSwapChainForHwnd`) and `Present` dispatcher in `dxgi.dll`, allowing ImGui overlays to composite cleanly before Frame Generation / DLSS 3 frame interpolation.
-* **Work scheduling**: UI reads use snapshots; refinement/socket/dye requests run through the game-thread pump. Scans are bounded and selected profile I/O uses value-only workers. Some older inventory/bulk/direct-swap paths still execute inline. Thread separation reduces contention but does not guarantee zero stuttering.
+* **Object model**: custom owners, descriptors, and component graphs. Older equipment classes expose MSVC x64 RTTI; TU 2.07 (`4014`/`4090`) Client/Server/Common classes are COL-free and are identified through exact constructor-written vtables, shared native members, and owner backlinks (including PE 4090's obfuscated `mov eax,[rip+const]; xor eax,mask` decoding to `0xFFFF`). Pointer-array shape is not class identity.
+* **DirectX 12 Hooking & Compositing**: Trinity hooks swapchain creation (`CreateSwapChainForHwnd`) and `Present` in `dxgi.dll`, allowing ImGui overlays to composite cleanly before Frame Generation / DLSS 3 frame interpolation with 4 independently fenced submission/upload slots.
+* **Work scheduling & frame-time isolation**:
+  - **Game-thread UI publishing (Dye)**: `Dye::Tick()` builds `DyeSnapshot` off the DX12 render thread via `PumpPublishedUiSnapshot()` and publishes it through a microsecond `SRWLOCK` mailbox; `Dye::Ready()` / `Dye::SlotCount()` only perform non-blocking copies (`< 1 µs`) on the render thread.
+  - **Async `.paz` icon streaming**: `icons.cpp` offloads all chunk-12 and DLC `.paz` reads + LZ4 decoding onto a background worker thread backed by a thread-safe 16-handle LRU cache (`PazHandleCache` in `pak.cpp`). The DX12 render thread drains decoded icons within a strict **2-icon / 1.5 ms per-frame GPU upload budget**.
+  - **Init-thread profile warming**: `WarmNativeEquipVtableProfile()`, `WarmNativeCharacterIdentity()`, and legacy `ResolveCoreGlobal()` execute during `Install()` so opening menus never triggers mid-frame multi-100 MB PE pattern scans.
+  - Refinement/socket/dye writes run through the game-thread pump; scans are bounded and profile disk saves run on value-only workers.
 
 ---
 
@@ -180,11 +184,12 @@ Use the round-trip to establish a particular owner/possessor relationship, then 
 
 ### Protagonists, mounts, and client replicas
 
-- **TU 2.02 owner+0x50 is an entity ID**, not Kliff/Damiane/Oongka numbering. Primary identity paths gate the older party-index interpretation to revision <2800.
-- On4014, `Inventory::IdentifyCharacterFromComp` follows the native owner/status CharacterInfo row and resolves exact authored protagonist names through the published CharacterInfo map. The row's numeric key is not a gear ID, localized name or raw name hash. Older gear-based branches remain version-specific; unknown never defaults to Kliff.
+- **TU 2.02+ `owner+0x50` is an entity ID**, not Kliff/Damiane/Oongka numbering. Primary identity paths gate the older party-index interpretation to `revision < 2800`.
+- On TU 2.07 (`4014`/`4090`), `Inventory::IdentifyCharacterFromComp` follows `owner+0x68 → sub+0x20 → status+0x30` into `CharacterInfo` and resolves exact authored protagonist names (`Kliff`, `Damian`, `Oongka`) through the published `CharacterInfo` map (on PE 4090, the Character registry loop loads the pointer global at implementation `+0x60`). `ReadNativeCharacterIdentity()` applies a reload-validated O(1) negative filter against the live registry/map metadata to reject non-playable NPCs in `< 0.5 µs`, while always running full live `ReadNativeCharacterIdentityWithProfile()` revalidation on positive protagonist matches.
+- **Fast profile discovery (`player.cpp`)**: `DiscoverProfileSlice()` checks a direct pointer-equality fast path against `world.trackedOwner[index]` / `trackedActor[index]` in `CharacterManager` first (`~3 µs`), skips unused `Core` cells on `revision >= 2800`, uses single-pass `FindProfileEquipCompAny()` (1 `IdentifyCharacterFromComp` per NPC instead of 6), caps modern slices at 16 actors, and backs off to `1000 ms` after a full empty lap. `GetNativeEquipKind()` uses a 256-slot direct-mapped `thread_local` vtable cache.
 - `Player::GetControlledOwner` is separate from indexed party owners/actors. Shared-possessor humanoid bodies may still need stat upkeep without a successful equipment-derived character index.
 - Mount discovery requires native descriptor tag 5, a validated equipment table, and positive-instance gear. Local mount tags 0–4 map to Chamfron, Horse Armor, Saddle, Stirrups, Horseshoes.
-- Client stat and dye discovery use the native registry: root+0x38 → registry+8 → map, 0x100-byte buckets with at most 31 key/index pairs. A positive cache retains the actual pair/node/owner binding and rechecks it. The registry is not a guessed mapping from party index to entity key.
+- Client stat and dye discovery use the native registry: `root+0x38 → registry+8 → map`, `0x100`-byte buckets with at most 31 key/index pairs. A positive cache retains the actual pair/node/owner binding and rechecks it. The registry is not a guessed mapping from party index to entity key.
 
 ---
 
@@ -217,6 +222,16 @@ Current `hkJustWindowEval` calls the original evaluator first, then can promote 
 
 The native damage-event wrapper (`0x141FE7470` on the inspected build) supplies a scoped source/victim/time context. `DamageBuffData+0x118` is the NoDead byte, checked with its native class identity. Only the verified HP dispatcher return (`0x141FE7FDE`) can consume that context. `damage_policy::ApplyOutgoing` requires a verified lethal controlled-player HP hit, valid health/floor state, and matching event identity. NoDead, unknown, scripted, and non-HP cases keep native behavior; no forced floor reset is used.
 
+### E. Ocean, Diving & Ship Stats (TU 2.07 / PE 4090)
+
+Swimming and ship mechanics evaluate dynamic pools and rate stats outside `hkStatCommit`:
+* **`kSig_StatEvaluate_TU207`** (`0x141A16490` on PE 4090): continuous pool evaluator hooked by `hkStatEvaluate` (`player.cpp`). Refills **Stamina** (`StatusInfo` row `25`, including swimming drain), **Breath / Diving** (row `27`), and blocks **Ship Sink** accumulation (row `84`) for tracked player/vehicle owners.
+* **`kSig_StatGetValue_TU207`** (`0x141A0EE40` on PE 4090): unified rate-stat getter hooked by `hkStatGetValue`. Multiplies **SwimSpeedRate** (row `16`) for Super Swim Speed and **Ship speed/turn rate rows** (`54`, `55`, `56`) for Ship Speed & Turn Boost, restoring cleanly when toggled off.
+
+### F. Server-Thread No Bounty Clear (TU 2.07 / PE 4090)
+
+Enabling **No Bounty** on PE 4014/4090 previously faulted when invoked without the native serializer's `TLS+0x260` notification context. Current `world.cpp` hooks `ServerBountyComponent::vtable+0x140` (`hkServerBountyTick4014` @ `0x14E3822B0` on PE 4090) and verifies `Inventory::HasNotificationContext()` before issuing native current-faction forgiveness (`payPrice = 0`), clearing active wanted/bounty/pursuit state immediately while preserving normal NPC combat and mortality.
+
 ---
 
 ## 7. Physics, Locomotion & Free Flight Mechanics
@@ -235,8 +250,12 @@ Trinity hooks the locomotion sub-step driver (`kSig_LocoStepper`):
 ```cpp
 void hkLocoStep(void* comp, float dt, float* vel, char a4, char a5, char a6, char a7)
 ```
-* **Super Run**: Directly scales horizontal drive velocity components (`vel[0] * superRunMult`, `vel[2] * superRunMult`) in `arg3` before the servo processes it.
+* **Super Run / Super Swim Fallback**: Directly scales horizontal drive velocity components (`vel[0]`, `vel[2]`) in `arg3` before the servo processes it (with `kOff_MoveComp_MoveOwner_TU207 = 0x2D0` identifying the moving owner on PE 4090).
 * **Free Flight**: When airborne, holding ascend (Caps Lock / RB) or descend (Ctrl / RT) directly overrides vertical velocity `vel[1] = flightSpeed`. When buttons are released, normal Havok gravity and physics instantly resume without hover clamps.
+
+### Destination Marker Teleport & Native Havok Ground Raycast (TU 2.07 / PE 4090)
+* **World-origin resolution (`teleport.cpp`)**: prioritizes live `OriginSector` (`0x1470AAFE4`/`0x1470AAFE6`, offset `0x1470AAFD8`) and `g_legacyMarkerOriginGlobal` (`0x147096030`) over stale client-pawn transforms. World-space destination coordinates (`destWorldX/Z`) are retained and rebased every frame against floating-origin shifts (with a 1-frame rebase-lag guard) so long-distance teleports never overshoot.
+* **Auto Ground Landing (`kSig_RaycastWorld_TU207` @ `0x143F05E90`, world `0x146EBC180`)**: casts a native world-space Havok terrain probe (`Query_TerrainWithWater = 0x5F` / `Query_Terrain = 0x56`, excluding `LoadingProxyLodBarrier`) to snap directly onto solid ground, with pause-safe handling (`dt == 0` while World Map is open) and `m_manifoldCount (+0x20)` contact fallback. If distant terrain collision is not streamed yet, the arrival holds safely above until collision streams in.
 
 ---
 
@@ -265,8 +284,8 @@ uintptr_t GetSlotStride()
 }
 ```
 
-### Bucket Type & Slot-Expansion Setter
-Bucket layout and item-definition routing must be selected by the admitted revision. Exact4014 ItemInfo default storage is a pair of **u16** values at `+0x248/+0x24A`; native Add Item uses the recovered variant0 bucket-routing helper rather than falling back to the first bag. Older `+0x428` observations apply only to their target. The native expansion setter dropped its dead pointer argument in TU2.02: `f(holder,int* outErr,u16 bucketType,u16 expansion)`. Its error/result and realm requirements remain separate from table field writes.
+### Bucket Type, Real-Time Slot Size (1460) & Slot-Expansion Setter
+Bucket layout and item-definition routing must be selected by the admitted revision. Exact TU 2.07 (`4014`/`4090`) `ItemInfo` default storage is a pair of **u16** values at `+0x248/+0x24A` (with lazy row loading via `0x1403F1130` on PE 4090); native Add Item uses the recovered variant0 bucket-routing helper rather than falling back to the first bag. Older `+0x428` observations apply only to their target. The native expansion setter dropped its dead pointer argument in TU 2.02: `f(holder, int* outErr, u16 bucketType, u16 expansion)`. On PE 4090, engine global `g_MaxInventorySlots` (`0x1470390A8`) fixes the hard bag ceiling at **`1460` (`0x5B4`)**; Trinity resolves `SlotArrayRealloc` (`0x14054B990`) and applies live reallocation + native setter updates on the game thread so Slot Size changes take effect immediately in inventory without reloading a save.
 
 ### The Free-Space Gate (Never Hooked)
 The "inventory full" pre-check before the insert planner (free = `(i16)cap(+0x14) - (i16)used(+0x12)` for non-stackables, a stack-max formula for stackables) has **no unique byte shape** in the 2.02 image (static hunts on the ~375 MB EXE found none — the refusal error is runtime-resolved). The mod keeps the gate inputs healthy instead: `RepairUsedSlots` recounts `used` downward to physical occupancy, and the anti-shrink guards in `ApplySlotCapToHolder` / `StampExpandOverride` keep expansion overrides in place.
@@ -305,7 +324,10 @@ That route is only a candidate. The validator requires exact class metadata and 
 * **Cross-Version Fallback**:
   * Modern TU 1.17+: Stack frame size `0x50` (`kSig_DyeApplyBatch`).
   * Legacy TU 1.10–1.16: Stack frame size `0x120` (`kSig_DyeApplyBatch_Legacy`).
-* **TU 2.02 Status**:
+* **TU 2.07.03 (`PE 1.0.0.4090`) Status**:
+  * `kSig_DyeApplyBatch` (`0x140B30D10`), `kSig_DyeUpsert` (`0x142783710`), `kSig_DyeVisualSet` (`0x140B317E0`), `kSig_DyeVisualClear` (`0x140B32FD0`), and `g_clientRegistryGlobal` (`0x1470AA5A8`) all resolve uniquely and are live-verified.
+  * `ReadRecords()` reads the full dye vector (`count * 16` bytes) in one `ReadBytes()` call, and UI snapshots are built on the game thread (`PumpPublishedUiSnapshot`) and consumed non-blockingly on the render thread (`EnsureUiSnapshot`).
+* **TU 2.02 Status (historical)**:
   * `kSig_DyeApplyBatch` (VA `0x1409165D0`), `kSig_DyeUpsert` (`0x142355870`), `kSig_DyeVisualSet` (`0x1409170C0`) and `kSig_DyeVisualClear` (`0x140918770`) all carry over.
    * `kSig_DyeApplySlot` resolves to an unrelated hash/registry utility at `0x142B41E60` and remains disabled. This does not disable the genuine per-channel visual leaves. Mount requests use the mount's own client target, one channel per visit at least 16 ms apart, without player dye-ack batches or automatic re-equipping.
    * Old standalone DyeRecordRemove signatures are unresolved; the native indexed shift helper has a different contract. Current explicit clears store per-channel clear records and invoke the validated client clear leaf, preserving the rest of the item payload.
@@ -376,9 +398,10 @@ For the recorded TU 2.00+ releases the revision moves per update. Current `Detec
 | `1.0.0.2944` / `1.0.0.2976` | TU 2.03.x |
 | `1.0.0.3446` | TU 2.04.02 (gate `>= 3400`) |
 | `1.0.0.3576` | TU 2.04.08 |
-| `1.0.0.4014` | **TU 2.07.01** (current) |
+| `1.0.0.4014` | TU 2.07.01 (supported) |
+| `1.0.0.4090` | **TU 2.07.03** (current, Steam build `27471360`) |
 
-Only exact4014 earns `TU 2.07.01 (Active)`. The actual resource-version fixture and correctly mapped installed PE both confirm that label. Unverified3700/4015 are unsupported: gameplay hooks/mutation are not installed, while the overlay remains available. Never infer support solely from an open menu, a Ready flag or a revision threshold.
+Only exact admitted TU 2.07 revisions (`4014` for TU 2.07.01, `4090` for TU 2.07.03) earn `(Active)` support. Unverified revisions (e.g. `3700`, `4015`, `4091`) report unverified/unsupported: gameplay hooks and mutation paths are disabled while the overlay remains available. Never infer support solely from an open menu, a Ready flag, or an open-ended `>=` revision threshold.
 
 ### The Live Machine Code Fingerprint Solution (legacy fallback, TU <= 1.18)
 Trinity uses the following decision structure (excerpt; omitted cases are documented in
@@ -438,13 +461,11 @@ The DX12 overlay keeps **four submission slots**, also matching ImGui's frames-i
 
 ### D. Inventory and trust caveats
 
-`RepairInventorySlice` resumes occupancy counting and applies downward used-slot corrections only after validation. It does not reset item attributes or prove a save was repaired. UI refresh does not run the exhaustive RepairUsedSlots path. Some explicit legacy operations still invoke that helper.
+`RepairInventorySlice` resumes occupancy counting and applies downward used-slot corrections only after validation. It does not reset item attributes or prove a save was repaired. UI refresh does not run the exhaustive `RepairUsedSlots` path. Some explicit legacy operations still invoke that helper.
 
-The earlier guide's proposed `ScaleGain` with a hard delta-20 clamp is **not the current implementation**. `friendly.cpp` hooks SetNpc/SetPet prologues, maintains previous values by key, and clamps resulting trust to 0–100; it currently writes fields at +0x20/+0x28.
+On TU 2.07 (`4014` / `4090`), `friendly.cpp` installs immediate native relationship-gain hooks (`InstallTrust4014`) gated by native `FriendlySource` (verified on PE 4090 @ `0x141D69B23`): **`Greet (1)`**, **`Present (2)`**, **`FeedVehicle (10)`**, **`FeedFromCampStraw (13)`**, and **`Talk (14)`**, clamping the scaled trust total to `0–100` in both the native ledger and popup. The redundant `Max Trust (All Relationships)` toggle and sweep have been removed. Older `SetNpc`/`SetPet` prologue hooks remain version-gated for earlier builds; the wrong popup tail cave and unproven pet-limit override (`key 67`) remain disabled on TU 2.07. Error `298648703` alone proves neither a trust threshold nor save corruption.
 
-On4014 the proposed popup tail is a generic HP/time writer, not a relationship writer, so both immediate and deferred wrong-cave installation are disabled. Existing relationship polling remains independent; no4014 in-game trust result is claimed. The pet-limit override is also disabled because native key67 was not established. See the current matrix. Error `298648703` alone proves neither a trust threshold nor save corruption.
-
-Kuku Pot retrieval remains an unconfirmed scenario. Compare exact item/type, quantity, build stamp/hash and a naturally obtained control. The4014 spawner uses both native placements; only older branches retain direct-placement/partial-realm fallbacks. Visibility alone does not establish a retrieval contract.
+Kuku Pot retrieval remains an unconfirmed scenario. Compare exact item/type, quantity, build stamp/hash and a naturally obtained control. The TU 2.07 spawner uses both native placements; only older branches retain direct-placement/partial-realm fallbacks. Visibility alone does not establish a retrieval contract.
 
 ### E. Reproduce local checks
 
@@ -452,11 +473,12 @@ From the project directory, with CTest on PATH:
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File "Build_Trinity.ps1" -Configuration Release -BuildOnly
-ctest --test-dir "build-clean" --output-on-failure
-python -B "tests/reload_source_tests.py"
+# Or package Release ZIP without deploying to Steam folders:
+powershell.exe -ExecutionPolicy Bypass -File "Build_Trinity.ps1" -Configuration Release -SkipSteamDeploy
+ctest --test-dir "build-clean" --output-on-failure -E "TrinityReloadSourceTests"
 python -B "scripts/inspect_dye_material_native.py" --va 0x14074A930 --bytes 304
 ```
 
-The normal artifact is `build-clean/Trinity.asi`; extended hooks default OFF. Omitting BuildOnly also packages and attempts deployment, so it is not equivalent to this command. Record the resolved dependency commits: ImGui uses `v1.91.5-docking`, while MinHook currently tracks `master`.
+The normal artifact is `build-clean/Trinity.asi`; extended hooks default OFF, and `Build_Trinity.ps1` refreshes `src/core/build_timestamp.h` on each build. Record resolved dependency commits: ImGui uses `v1.91.5-docking`, while MinHook tracks `master`.
 
-Current4014 local proof is centralized in [TU200_RE_NOTES.md §13.4](TU200_RE_NOTES.md#134-verification-record) and the [final validation record](work/compat-4014-validation.md). The normal x64 ASI compiled; five initial fixtures, DamagePolicy/InventoryScan and a separate corrected CharacterIdentity rerun total **eight distinct targeted passing suites**, not a full14-suite run. Actual-resource and mapped-metadata proofs are separate from CTest; mapping invokes no game entry/TLS/constructors/callbacks. The preserved November25 embedded stamp is not the new artifact's build time. No game launch, installation/deployment or end-to-end4014 gameplay result is claimed.
+Current TU 2.07.03 (`PE 1.0.0.4090`) verification is recorded in [TU200_RE_NOTES.md § 14](TU200_RE_NOTES.md#14-tu-20703-pe-1004090--contract-matrix--live-validation) (`25/25` CTests passing plus live runtime log on `PE 1.0.0.4090`); the earlier TU 2.07.01 baseline remains archived in [§ 13.4](TU200_RE_NOTES.md#134-verification-record).

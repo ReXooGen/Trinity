@@ -79,10 +79,89 @@ namespace trinity::game
         return identity;
     }
 
+    inline void WarmNativeCharacterIdentity()
+    {
+        (void)info_keys_detail::Profile(InfoKeyTable::Character);
+        (void)info_keys_detail::NativeHash();
+    }
+
     inline int ReadNativeCharacterIdentity(uintptr_t owner, uintptr_t tableGlobal, uintptr_t keyOff = 8, bool modern = false)
     {
         if (!modern) return ReadNativeCharacterIdentityWithProfile(owner, tableGlobal, keyOff, false, {}, nullptr);
-        return ReadNativeCharacterIdentityWithProfile(owner, tableGlobal, keyOff, true,
-            info_keys_detail::Profile(InfoKeyTable::Character), info_keys_detail::NativeHash());
+        const auto& profile = info_keys_detail::Profile(InfoKeyTable::Character);
+        const auto hash = info_keys_detail::NativeHash();
+
+        // Fast reload-validated negative filter for NPCs: validate the live
+        // registry + single published name-map metadata against cached protagonist
+        // keys so non-playable actors reject in O(1) without 3 hash-table walks.
+        // Any positive match still runs full live ReadNativeCharacterIdentityWithProfile.
+        using namespace trinity::mem;
+        if (keyOff == 0 && hash)
+        {
+            uintptr_t sub = 0, status = 0, back = 0, table = 0, def = 0;
+            uint16_t row = 0;
+            uint32_t actualKey = 0;
+            InfoTableView view{};
+            if (!IsValidUserPtr(owner) || !IsValidUserPtr(tableGlobal) ||
+                !ReadPtr(owner + 0x68, &sub) || !IsValidUserPtr(sub) ||
+                !ReadPtr(sub + 0x20, &status) || !IsValidUserPtr(status) ||
+                !ReadPtr(status + 8, &back) || back != owner ||
+                !Read16(status + 0x30, &row) ||
+                !ReadPtr(tableGlobal, &table) || !IsValidUserPtr(table) ||
+                !ReadInfoTable(table, view, true) || view.count > 65536 ||
+                row >= view.count || !(def = view.Row(row)) ||
+                !Read32(def, &actualKey) || !actualKey)
+                return -1;
+
+            struct ProtagonistKeyCache
+            {
+                uintptr_t regArray = 0, owner0 = 0, buckets0 = 0, nodes0 = 0;
+                uint32_t  regCount = 0, bucketCount0 = 0, mapCount0 = 0;
+                uint32_t  keys[3] = {};
+                bool      valid = false;
+            };
+            static thread_local ProtagonistKeyCache cache{};
+            info_keys_detail::Registry reg{};
+            if (info_keys_detail::ReadRegistry(profile, reg) && reg.count == 1)
+            {
+                uintptr_t regOwner = 0, cb = 0, vt = 0;
+                info_keys_detail::NameMap map{};
+                if (ReadPtr(reg.array, &regOwner) && ReadPtr(reg.array + 8, &cb) && cb == profile.callback &&
+                    ReadPtr(regOwner, &vt) && vt == profile.ownerVtable &&
+                    info_keys_detail::ReadMap(regOwner, map))
+                {
+                    if (!cache.valid || cache.regArray != reg.array || cache.regCount != reg.count ||
+                        cache.owner0 != regOwner || cache.buckets0 != map.buckets || cache.nodes0 != map.nodes ||
+                        cache.bucketCount0 != map.bucketCount || cache.mapCount0 != map.count)
+                    {
+                        cache.valid = false;
+                        constexpr const char* names[] = {"Kliff", "Damian", "Oongka"};
+                        uint32_t resolved[3]{};
+                        bool ok = true;
+                        for (unsigned i = 0; i < 3; ++i)
+                            ok &= ResolveAuthoredInfoKey(profile, names[i], resolved[i], hash);
+                        if (ok && resolved[0] != resolved[1] && resolved[0] != resolved[2] && resolved[1] != resolved[2])
+                        {
+                            cache.regArray = reg.array;
+                            cache.regCount = reg.count;
+                            cache.owner0 = regOwner;
+                            cache.buckets0 = map.buckets;
+                            cache.nodes0 = map.nodes;
+                            cache.bucketCount0 = map.bucketCount;
+                            cache.mapCount0 = map.count;
+                            cache.keys[0] = resolved[0];
+                            cache.keys[1] = resolved[1];
+                            cache.keys[2] = resolved[2];
+                            cache.valid = true;
+                        }
+                    }
+                    if (cache.valid &&
+                        actualKey != cache.keys[0] && actualKey != cache.keys[1] && actualKey != cache.keys[2])
+                        return -1;
+                }
+            }
+        }
+
+        return ReadNativeCharacterIdentityWithProfile(owner, tableGlobal, keyOff, true, profile, hash);
     }
 }
