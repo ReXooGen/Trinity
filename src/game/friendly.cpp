@@ -55,9 +55,13 @@ namespace trinity::game
 
         bool IsNpcInteractionSource4014(uint8_t source)
         {
-            // Native FriendlySource: Greet=1, Present=2, Talk=14. The observed
-            // NPC dialogue +5 event uses Talk, not Greet (see runtime capture).
-            return source == 1 || source == 2 || source == 14;
+            // Native FriendlySource (PE 4090 @ 0x141D69B23):
+            //   1  = Greet (NPC greet)
+            //   2  = Present (NPC/pet gift)
+            //   10 = FeedVehicle (feeding mounts/animals)
+            //   13 = FeedFromCampStraw (feeding animals from camp straw)
+            //   14 = Talk (NPC dialogue)
+            return source == 1 || source == 2 || source == 10 || source == 13 || source == 14;
         }
 
         bool TrustOwnerCurrent4014(const TrustScope4014& scope)
@@ -156,7 +160,7 @@ namespace trinity::game
                 MH_QueueEnableHook(g_trustApplyTarget4014) == MH_OK && MH_ApplyQueued() == MH_OK)
             {
                 g_trustReady4014 = true;
-                LOG_OK("friendly: immediate native Greet/Present/Talk gain hooks installed (native ledger/popup clamp).");
+                LOG_OK("friendly: immediate native Greet/Present/Talk/Feed gain hooks installed (native ledger/popup clamp).");
                 return true;
             }
             if (prepared == MH_OK) MH_DisableHook(g_trustPrepareTarget4014);
@@ -654,7 +658,10 @@ namespace trinity::game
     bool Friendly::Install()
     {
         if (core::GetGameVersion().revision >= 4014)
-            return core::GetGameVersion().revision == 4014 && InstallTrust4014();
+        {
+            const uint16_t rev = core::GetGameVersion().revision;
+            return (rev == 4014 || rev == 4090) && InstallTrust4014();
+        }
         // 0. TU 2.04 ledger writer hook (SetNpc/SetPet were inlined; this shared
         //    record writer is their 3446 successor and serves both realms).
         //    3446-pinned: skip on 3460+ - the prologue bytes repeat across the
@@ -880,71 +887,7 @@ namespace trinity::game
         // Every greet/gift diff between two dumps = the live ledger path.
 
 
-        // Max Trust sweep: drive every discovered relationship in the ledger to
-        // the game cap (100). The 3446/3460 sessions proved direct ledger writes
-        // at any value <= cap are accepted and persist (105 survived minutes of
-        // play; maxed NPCs read exactly 100), so a straight write per record is
-        // safe. One full sweep per 2s; a toast fires once per sweep when at
-        // least one record was raised.
-        void SweepMaxTrust()
-        {
-            const uintptr_t client = Player::GetControlledOwner();
-            if (client < kMinPointer) return;
-            static ULONGLONG s_next = 0;
-            static uint32_t s_prevSize = 0xFFFFFFFFu;
-            static uintptr_t s_prevEntries = 0;
-            const ULONGLONG now = GetTickCount64();
-            if (now < s_next) return;
-            s_next = now + 2000;
-            // The game rebuilds this ledger during world load (appending records
-            // and reallocating the entries array). Sweeping while it grows is a
-            // TOCTOU: the size read here can be stale the moment the game
-            // reallocates, and writes land in freed memory - the delayed crash
-            // on first world entry. Only sweep when size AND entries base are
-            // identical two passes in a row, and re-read the base before every
-            // record.
-            uint32_t size = 0;
-            uintptr_t entries = 0;
-            uintptr_t comp = 0;
-            if (!mem::ReadPtr(client + kOff_Owner_Actor, &comp) || comp < kMinPointer ||
-                !mem::ReadPtr(comp + kOff_Sub_FriendlyComp, &comp) || comp < kMinPointer ||
-                !Read32(comp + kOff_FriendlyComp_Size, &size) || !size || size > 4096 ||
-                !mem::ReadPtr(comp + kOff_FriendlyComp_Entries, &entries) || entries < kMinPointer)
-                return;
-            if (size != s_prevSize || entries != s_prevEntries)
-            {
-                s_prevSize = size;
-                s_prevEntries = entries;
-                return; // still building - leave it alone this pass
-            }
-            int raised = 0, seen = 0;
-            for (uint32_t i = 0; i < size; ++i)
-            {
-                // Re-derive per record: the game may reallocate mid-sweep.
-                uintptr_t e = 0, rec = 0;
-                uint32_t liveSize = 0;
-                if (!Read32(comp + kOff_FriendlyComp_Size, &liveSize) || liveSize < size) return;
-                if (!mem::ReadPtr(comp + kOff_FriendlyComp_Entries, &entries) || entries < kMinPointer) return;
-                if (!mem::ReadPtr(entries + static_cast<uintptr_t>(i) * 8, &e) || e < kMinPointer) continue;
-                if (!mem::ReadPtr(e + 8, &rec) || rec < kMinPointer) continue;
-                ++seen;
-                int64_t value = 0;
-                if (!Read64(rec + 8, reinterpret_cast<uint64_t*>(&value)) || value < 0 || value > kFriendly_Max)
-                    continue;
-                if (value >= kFriendly_Max) continue;
-                Write64(rec + 8, static_cast<uint64_t>(kFriendly_Max));
-                ++raised;
-            }
-            if (raised > 0)
-            {
-                LOG_OK("friendly: max trust raised %d/%d relationship(s) to %lld.",
-                       raised, seen, static_cast<long long>(kFriendly_Max));
-                ui::Toast("Max Trust: %d relationship(s) -> %lld", raised,
-                          static_cast<long long>(kFriendly_Max));
-            }
-        }
-
-        // Trust scaling runs entirely through PollTrustMultiplier + SweepMaxTrust.
+        // Trust scaling on legacy builds runs through PollTrustMultiplier.
         //
         // A detour on the 3460 realm-processing function (sub_1418E3650) was tried
         // and reverted. The reason is NOT the record layout - it is the prologue:
@@ -1164,10 +1107,7 @@ namespace trinity::game
         const State& st = State::Get();
         if (core::GetGameVersion().revision >= 4014)
         {
-            // Max Trust is a separate explicit feature. The multiplier has no
-            // poll, baseline, queued surplus or replica correction on PE4014.
-            if (st.trustMult && st.trustMultVal > 1.0f && st.maxTrust)
-                __try { SweepMaxTrust(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            // PE4014+ trust multiplier is purely event-driven inside hkTrustApply4014.
             return;
         }
 
@@ -1186,8 +1126,6 @@ namespace trinity::game
             g_trustSeeded = false;
             return;
         }
-        if (st.maxTrust)
-            __try { SweepMaxTrust(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 
         // Authority. The apply cave scales the EVENT (popup + ledger), the
         // poll scales the LEDGER - exactly one may own a gain or it doubles.

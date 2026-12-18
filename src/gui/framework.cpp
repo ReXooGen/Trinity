@@ -71,7 +71,7 @@ namespace trinity::ui
     bool     g_needFontRebuild = false;
     float    g_x = 0.0f, g_y = 0.0f, g_width = 0.0f, g_listTop = 0.0f, g_menuTop = 0.0f;
     int      g_rowIndex  = 0;
-    char     g_selectedDesc[256] = {};
+    char     g_selectedDesc[640] = {};
     char     g_selectedItemName[128] = {};
     char     g_selectedItemIcon[64] = {};
     TooltipPreviewInfo g_selectedTooltip = {};

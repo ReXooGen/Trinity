@@ -95,6 +95,7 @@ namespace trinity::game
         using HolderPlacementFlag_t = uint8_t(__fastcall*)(void* holder);
         using BucketTypeForItem_t = void*(__fastcall*)(void* holder, uint16_t* out,
                                                       uint16_t typeId, uint8_t variant);
+        using ItemInfoGetOrLoadRow_t = void*(__fastcall*)(void* itemTable, uint32_t rowIndex);
         using FreePlacements_t  = void(__fastcall*)(void* vec);
         using ItemValueDtor_t   = void(__fastcall*)(void* itemVal);
         GetItemQty_t      oGetItemQty      = nullptr;
@@ -109,6 +110,8 @@ namespace trinity::game
         CommitPlacement207_t oCommitPlacement207 = nullptr;
         HolderPlacementFlag_t oHolderPlacementFlag = nullptr;
         BucketTypeForItem_t oBucketTypeForItem = nullptr;
+        ItemInfoGetOrLoadRow_t oItemInfoGetOrLoadRow = nullptr;
+        uintptr_t g_gvTableGlobal = 0;
         FreePlacements_t  oFreePlacements  = nullptr;
         ItemValueDtor_t   oItemValueDtor   = nullptr;
         void*          g_qtyTarget   = nullptr;
@@ -275,15 +278,21 @@ namespace trinity::game
         std::atomic<uint64_t> g_inventoryMutation{1};
 
         void EnsureTablesResolved();
+        void ResolveItemInfoLazyLoader();
+        bool ValidModernItemRow(uint16_t typeId);
 
-        bool ModernInfo() { return core::GetGameVersion().revision == 4014; }
+        bool ModernInfo()
+        {
+            const uint16_t r = core::GetGameVersion().revision;
+            return r == 4014 || r == 4090;
+        }
         uintptr_t ItemCapOffset() { return ModernInfo() ? kOff_ItemDef_ApplyMaxStackCap_TU207 : kOff_ItemDef_ApplyMaxStackCap; }
         uintptr_t InventoryDefaultOffset() { return ModernInfo() ? kOff_InvDef_DefaultSlots_TU207 : kOff_InvDef_DefSlots; }
         uintptr_t InventoryMaxOffset() { return ModernInfo() ? kOff_InvDef_MaxSlots_TU207 : kOff_InvDef_MaxSlots; }
         bool InventoryWritesAllowed()
         {
             const auto& version = core::GetGameVersion();
-            return version.isSupported && version.revision <= 4014;
+            return version.isSupported && (version.revision <= 4014 || version.revision == 4090);
         }
         std::atomic<uint64_t> g_authoredItemEpoch{1};
 
@@ -2902,15 +2911,13 @@ namespace trinity::game
             uint16_t defSlots = 0, maxSlots = 0;
             if (!StorageSlotsForType(type, &defSlots, &maxSlots)) return false;
             if (value < 1) value = 1;
-            
-            // In Pearl Abyss engine, if expansion exceeds (maxSlots - defSlots),
-            // the transaction validator rejects the transaction with eErrNoTryOverExpandInventorySlot
-            // (Error 298648703 / 0x11CD047F).
-            // - On vanilla: maxSlots in table is 240.
-            // Dynamically clamp value to live table maxSlots (hard ceiling 700).
-            const uint16_t safeMax = (maxSlots > 0 && maxSlots <= 700) ? maxSlots : 700;
-            if (value > safeMax)
-                value = safeMax;
+            // PE 1.0.0.4090 engine global g_MaxInventorySlots (0x1470390A8) is
+            // 0x5B4 = 1460 across 49 call sites (InsertPlanner, UI grid, loops).
+            // SetAllTableMaxSlots keeps _maxSlotCount >= target while leaving
+            // _defaultSlotCount untouched at vanilla so expand is exact.
+            constexpr int kEngineMaxSlots = 1460;
+            if (value > kEngineMaxSlots)
+                value = kEngineMaxSlots;
 
             *out = (value > defSlots) ? static_cast<uint16_t>(value - defSlots) : 0;
             if (outDef) *outDef = defSlots;
@@ -3052,9 +3059,17 @@ namespace trinity::game
                         const uintptr_t bucket = BucketByType(reinterpret_cast<uintptr_t>(holder), type);
                         if (bucket)
                         {
+                            uint16_t used = 0;
+                            if (Read16(bucket + kOff_InvBucket_UsedSlots, &used) && used <= 1460 &&
+                                static_cast<uint32_t>(defSlots) + expand < used)
+                                expand = (used > defSlots) ? static_cast<uint16_t>(used - defSlots) : 0;
+                            const uint16_t finalCap = static_cast<uint16_t>(defSlots + expand);
                             UpsertOrigExpand(bucket, type, count);
                             Write16(bucket + kOff_InvBucket_ExpandSlots, expand);
-                            Write16(bucket + kOff_InvBucket_MaxSlots, static_cast<uint16_t>(defSlots + expand));
+                            Write16(bucket + kOff_InvBucket_DeltaRaw, expand);
+                            Write16(bucket + kOff_InvBucket_DeltaClamped, expand);
+                            Write16(bucket + kOff_InvBucket_MaxSlots, finalCap);
+                            GrowSlotArray(bucket, finalCap);
                         }
                     }
                     else
@@ -3068,12 +3083,19 @@ namespace trinity::game
                                 Read16(bucket + kOff_InvBucket_ExpandSlots, &curExpand);
                                 defSlots = (curCap >= curExpand) ? static_cast<uint16_t>(curCap - curExpand) : 0;
                                 uint16_t targetCap = static_cast<uint16_t>(st.invSlotSizeVal);
-                                if (targetCap > 700) targetCap = 700;
+                                if (targetCap > 1460) targetCap = 1460;
+                                uint16_t used = 0;
+                                if (Read16(bucket + kOff_InvBucket_UsedSlots, &used) && used <= 1460 && targetCap < used)
+                                    targetCap = used;
                                 expand   = (static_cast<int>(targetCap) > defSlots)
                                            ? static_cast<uint16_t>(targetCap - defSlots) : 0;
+                                const uint16_t finalCap = static_cast<uint16_t>(defSlots + expand);
                                 UpsertOrigExpand(bucket, type, count);
                                 Write16(bucket + kOff_InvBucket_ExpandSlots, expand);
-                                Write16(bucket + kOff_InvBucket_MaxSlots, static_cast<uint16_t>(defSlots + expand));
+                                Write16(bucket + kOff_InvBucket_DeltaRaw, expand);
+                                Write16(bucket + kOff_InvBucket_DeltaClamped, expand);
+                                Write16(bucket + kOff_InvBucket_MaxSlots, finalCap);
+                                GrowSlotArray(bucket, finalCap);
                             }
                         }
                     }
@@ -3475,6 +3497,9 @@ namespace trinity::game
             if (!ReadBountyBinding4014(binding, active)) { g_bountyAttempt4014 = {}; return false; }
             if (!active) return true;
             if (binding.Same(g_bountyAttempt4014) || Inventory::IsTransactionActive()) return false;
+            // Native clear publishes PacketA16 via TLS+0x260; never mutate server
+            // bounty state or switch realm on a thread without notification context.
+            if (!Inventory::HasNotificationContext()) return false;
             RealmState previous{};
             if (!Inventory::SwitchRealm(1, previous)) return false;
             bool success = false;
@@ -3510,6 +3535,146 @@ namespace trinity::game
         }
         // END PE4014 No Bounty
 
+        using ServerBountyTick4014_t = void(__fastcall*)(void* component);
+        ServerBountyTick4014_t oServerBountyTick4014 = nullptr;
+        void* g_bountyServerTickTarget4014 = nullptr;
+        std::atomic<ULONGLONG> g_bountyServerClearBackoffUntil{ 0 };
+        std::atomic<bool> g_bountyServerWasEnabled{ false };
+
+        void ClearAllBountiesOnServerThread4014(uintptr_t component)
+        {
+            if (!component || !g_clearBounty4014 || !g_bountyFactionGlobal4014) return;
+            if (Inventory::IsTransactionActive() || !Inventory::HasNotificationContext()) return;
+            if (!CurrentBountyOwner4014(component)) return;
+
+            uintptr_t ledger = 0, transient = 0, table = 0;
+            uint32_t count = 0, capacity = 0, transientCount = 0, transientCapacity = 0;
+            uint8_t phase = 0, deferred = 7;
+            uint64_t amount = 0;
+            uint16_t currentFaction = 0xFFFF;
+            if (!ReadPtr(component + 0x30, &ledger) ||
+                !Read32(component + 0x38, &count) || !Read32(component + 0x3C, &capacity) ||
+                count > capacity || capacity > 4096 || (count && ledger < kMinPointer) ||
+                !ReadPtr(component + 0x40, &transient) ||
+                !Read32(component + 0x48, &transientCount) || !Read32(component + 0x4C, &transientCapacity) ||
+                transientCount > transientCapacity || transientCapacity > 4096 ||
+                (transientCount && transient < kMinPointer) ||
+                !Read8(component + 0x18, &phase) || !Read8(component + 0x60, &deferred) ||
+                !Read64(component + 0x68, &amount) || !Read16(component + 0x28, &currentFaction))
+                return;
+
+            const bool anyActive = (count != 0 || transientCount != 0 || phase != 0 || deferred != 7 || amount != 0);
+            if (!anyActive)
+            {
+                g_bountyServerClearBackoffUntil.store(0, std::memory_order_relaxed);
+                return;
+            }
+
+            const ULONGLONG now = GetTickCount64();
+            if (now < g_bountyServerClearBackoffUntil.load(std::memory_order_relaxed))
+                return;
+
+            if (!ReadPtr(g_bountyFactionGlobal4014, &table) || table < kMinPointer) return;
+            InfoTableView factions{};
+            if (!ReadInfoTable(table, factions, true) || !factions.count || factions.count > 4096) return;
+
+            uint16_t rowsToClear[16]{};
+            int rowCount = 0;
+            auto addRow = [&](uint16_t row) {
+                if (row == 0xFFFF || row >= factions.count || !factions.Row(row) || rowCount >= 16) return;
+                for (int i = 0; i < rowCount; ++i)
+                    if (rowsToClear[i] == row) return;
+                rowsToClear[rowCount++] = row;
+            };
+
+            // Collect every active faction in the persistent ledger (handles fleeing across region borders).
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uint32_t key = 0;
+                if (!Read32(ledger + uintptr_t{i} * 0x40 + 0x28, &key) || !key) continue;
+                for (uint32_t r = 0; r < factions.count; ++r)
+                {
+                    const uintptr_t def = factions.Row(r);
+                    uint32_t defKey = 0;
+                    if (def && Read32(def, &defKey) && defKey == key)
+                    {
+                        addRow(static_cast<uint16_t>(r));
+                        break;
+                    }
+                }
+            }
+            addRow(currentFaction);
+            if (rowCount == 0) return;
+
+            uint8_t heapVal = 0xFF;
+            RealmHeapFlagAddr(&heapVal);
+            RealmState previous{};
+            bool switched = false;
+            if (heapVal != 1)
+            {
+                if (!Inventory::SwitchRealm(1, previous)) return;
+                switched = true;
+            }
+
+            int cleared = 0;
+            bool hadError = false;
+            __try
+            {
+                for (int i = 0; i < rowCount; ++i)
+                {
+                    if (!CurrentBountyOwner4014(component)) { hadError = true; break; }
+                    __try
+                    {
+                        alignas(8) uint32_t status[4] = { 0xFFFFFFFF, 0, 0, 0 };
+                        void* result = g_clearBounty4014(reinterpret_cast<void*>(component),
+                                                         status, rowsToClear[i], 0);
+                        if (result == status && status[0] == 0)
+                            ++cleared;
+                        else
+                            hadError = true;
+                    }
+                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    {
+                        hadError = true;
+                        break;
+                    }
+                }
+            }
+            __finally
+            {
+                if (switched)
+                    Inventory::RestoreRealm(previous);
+            }
+
+            if (cleared > 0)
+            {
+                LOG_OK("world: server-thread No Bounty cleared %d faction(s) and published HUD/guard reset.", cleared);
+            }
+            if (hadError)
+            {
+                g_bountyServerClearBackoffUntil.store(now + 2000ULL, std::memory_order_relaxed);
+                LOG_WARN("world: server-thread No Bounty clear reported error/fault; backing off 2s.");
+            }
+        }
+
+        void __fastcall hkServerBountyTick4014(void* component)
+        {
+            if (oServerBountyTick4014)
+                oServerBountyTick4014(component);
+
+            const bool enabled = State::Get().noBounty;
+            const bool wasEnabled = g_bountyServerWasEnabled.exchange(enabled, std::memory_order_acq_rel);
+            if (!enabled)
+            {
+                g_bountyServerClearBackoffUntil.store(0, std::memory_order_relaxed);
+                return;
+            }
+            if (!wasEnabled)
+                g_bountyServerClearBackoffUntil.store(0, std::memory_order_relaxed);
+            if (component)
+                ClearAllBountiesOnServerThread4014(reinterpret_cast<uintptr_t>(component));
+        }
+
         void* g_bountyRegisterTarget4014 = nullptr;
         bool InstallBounty4014()
         {
@@ -3542,6 +3707,29 @@ namespace trinity::game
                 reinterpret_cast<void*>(&hkCanRegisterBounty4014), reinterpret_cast<void**>(&oCanRegisterBounty4014));
             if (created == MH_OK && MH_EnableHook(g_bountyRegisterTarget4014) == MH_OK)
             {
+                // Hook ServerBountyComponent::vtable+0x140 tick so active bounties clear on the
+                // genuine server thread (TLS+0x1FB == 1, TLS+0x260 != 0) with full PacketA16 HUD sync.
+                if (mem::CountMatches(kSig_BountyServerTick4014, 2) == 1)
+                {
+                    const uintptr_t tickAddr = mem::FindPattern(kSig_BountyServerTick4014);
+                    if (tickAddr)
+                    {
+                        void* tickTarget = reinterpret_cast<void*>(tickAddr);
+                        const MH_STATUS tCreated = MH_CreateHook(tickTarget,
+                            reinterpret_cast<void*>(&hkServerBountyTick4014),
+                            reinterpret_cast<void**>(&oServerBountyTick4014));
+                        if (tCreated == MH_OK && MH_EnableHook(tickTarget) == MH_OK)
+                        {
+                            g_bountyServerTickTarget4014 = tickTarget;
+                            LOG_OK("world: server-thread No Bounty clear hook installed @ %p.", tickTarget);
+                        }
+                        else if (tCreated == MH_OK)
+                        {
+                            MH_RemoveHook(tickTarget);
+                            oServerBountyTick4014 = nullptr;
+                        }
+                    }
+                }
                 LOG_OK("world: native current-faction forgiveness and local crime prerequisite installed.");
                 return true;
             }
@@ -3586,8 +3774,8 @@ namespace trinity::game
 
     bool Inventory::Install()
     {
-        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return false;
-        if (core::GetGameVersion().revision == 4014) InstallBounty4014();
+        if (!InventoryWritesAllowed()) return false;
+        if (ModernInfo()) InstallBounty4014();
         else mem::InstallHook("world: evaluate-wanted-state", kSig_EvaluateCrimeWantedState,
                               "Legacy crime aggregate override disabled",
                               &hkEvaluateCrimeWantedState, &oEvaluateCrimeWantedState, &g_evalWantedTarget, 0);
@@ -3723,6 +3911,7 @@ namespace trinity::game
                         }
                     }
                     LOG_OK("inventory: TU2.07 native add-item recipe resolved @ %p.", reinterpret_cast<void*>(a));
+                    ResolveItemInfoLazyLoader();
                 }
             }
             else LOG_WARN("inventory: TU2.07 add-item recipe not unique (%zu) - native Add Item disabled.", recipe.size());
@@ -3933,8 +4122,13 @@ namespace trinity::game
         mem::RemoveHook(&g_expandTarget); // after the restore above, which
                                           // still calls its trampoline
         mem::RemoveHook(&g_evalWantedTarget);
+        mem::RemoveHook(&g_bountyServerTickTarget4014);
+        oServerBountyTick4014 = nullptr;
+        g_bountyServerClearBackoffUntil.store(0, std::memory_order_relaxed);
+        g_bountyServerWasEnabled.store(false, std::memory_order_relaxed);
         mem::RemoveHook(&g_bountyRegisterTarget4014);
         oCanRegisterBounty4014 = nullptr; g_clearBounty4014 = nullptr;
+        oItemInfoGetOrLoadRow = nullptr; g_gvTableGlobal = 0;
         g_bountyServerVtable4014 = g_bountyFactionGlobal4014 = g_bountyRegisterReturn4014 = 0;
         g_bountyAttempt4014 = {};
         // REMOVED (v1.4.5): g_registerCrimeTarget no longer exists
@@ -4222,7 +4416,7 @@ namespace trinity::game
 
     bool Inventory::SetAllMaxStackSizes(bool enable, int64_t value)
     {
-        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return false;
+        if (!InventoryWritesAllowed()) return false;
         if (!g_itemTableGlobal) return false;
         uintptr_t table = 0;
         if (!ReadPtr(g_itemTableGlobal, &table)) return false;
@@ -4536,28 +4730,30 @@ namespace trinity::game
                         Read16(bucket + kOff_InvBucket_ExpandSlots, &curExpand);
                         defSlots = (curCap >= curExpand) ? static_cast<uint16_t>(curCap - curExpand) : 0;
                         uint16_t targetCap = static_cast<uint16_t>(value);
-                        if (targetCap > 700) targetCap = 700;
+                        if (targetCap > 1460) targetCap = 1460;
                         expand   = (static_cast<int>(targetCap) > defSlots)
                                    ? static_cast<uint16_t>(targetCap - defSlots) : 0;
                     }
 
-                    // Capture BEFORE the skip test, not after: a bucket built
-                    // at load time already matches the target when the table
-                    // was stamped pre-load (menu toggle), so the old order
-                    // skipped it without ever recording its vanilla expansion
-                    // - and the restore pass then found nothing to restore,
-                    // leaving buckets (and the UI footer that reads their cap)
-                    // at 700 after toggle-off in-world.
+                    // Never shrink a bucket below its currently occupied slots.
+                    uint16_t usedNow = 0;
+                    if (Read16(bucket + kOff_InvBucket_UsedSlots, &usedNow) && usedNow <= 1460 &&
+                        static_cast<uint32_t>(defSlots) + expand < usedNow)
+                    {
+                        expand = (usedNow > defSlots) ? static_cast<uint16_t>(usedNow - defSlots) : 0;
+                    }
+
+                    // Capture BEFORE the skip test so restore always knows the
+                    // bucket's true vanilla expansion even if it matched early.
                     CaptureOrigExpandOnce(bucket, type);
 
-                    // Already at the cap - but the slot ARRAY may still be
-                    // shorter than it (a bucket built pre-stamped from the
-                    // table, or one the engine re-stamped). The planner scans
-                    // min(cap, size), so grow the array here too or the
-                    // raised cap stays cosmetic.
-                    uint16_t cap = 0;
+                    // Skip only when BOTH the live cap AND expansion count match;
+                    // still ensure the backing slot vector is grown >= cap.
+                    const uint16_t wantCap = static_cast<uint16_t>(defSlots + expand);
+                    uint16_t cap = 0, curExp = 0;
                     if (Read16(bucket + kOff_InvBucket_MaxSlots, &cap) &&
-                        cap == static_cast<uint16_t>(defSlots + expand))
+                        Read16(bucket + kOff_InvBucket_ExpandSlots, &curExp) &&
+                        cap == wantCap && curExp == expand)
                     {
                         if (pair && !NativeAddPairCurrent(*pair)) return false;
                         GrowSlotArray(bucket, cap);
@@ -4571,22 +4767,19 @@ namespace trinity::game
                 }
                 else
                 {
-                    // Restore drives the engine setter with the captured
-                    // expansion, then force-writes cap = restoredDef + expand.
-                    // StorageSlotsForType here reads the RESTORED table (the
-                    // table pass runs first in SetAllSlotSizes), so defSlots is
-                    // the vanilla default - exactly what the bucket cap must
-                    // return to. The old fallback computed defSlots from the
-                    // bucket's CURRENT (modded) cap, which reproduced 700 and
-                    // made toggle-off a no-op on the footer.
+                    // Restore drives the engine setter with the captured vanilla
+                    // expansion. Because _defaultSlotCount is never clobbered,
+                    // StorageSlotsForType directly returns vanilla defSlots.
                     uint16_t maxS = 0;
                     if (!StorageSlotsForType(type, &defSlots, &maxS))
                     {
-                        // No table row: fall back to current-cap arithmetic,
-                        // but subtract the MOD delta, not reuse the cap.
-                        uint16_t curCap = 0;
+                        // No table row or row evicted: recover vanilla defSlots
+                        // by subtracting the bucket's CURRENT (modded) expand,
+                        // NOT the target origExpand.
+                        uint16_t curCap = 0, curExpand = 0;
                         Read16(bucket + kOff_InvBucket_MaxSlots, &curCap);
-                        defSlots = (curCap >= expand) ? static_cast<uint16_t>(curCap - expand) : 0;
+                        Read16(bucket + kOff_InvBucket_ExpandSlots, &curExpand);
+                        defSlots = (curCap >= curExpand) ? static_cast<uint16_t>(curCap - curExpand) : 0;
                     }
                 }
 
@@ -4596,7 +4789,7 @@ namespace trinity::game
                     oSetExpandSlots20202(reinterpret_cast<void*>(holder), &err, type, expand);
                 else if (oSetExpandSlots)
                     oSetExpandSlots(reinterpret_cast<void*>(holder), &err, nullptr, type, expand);
-                if (ModernInfo() && err != 0) return false;
+                if (ModernInfo() && err != 0) continue;
                 if (pair && !NativeAddPairCurrent(*pair)) return false;
 
                 // Guarantee maxSlots and expandSlots are updated on ALL buckets
@@ -4647,6 +4840,7 @@ namespace trinity::game
 
         bool SetAllTableMaxSlots(bool enable, uint16_t value)
         {
+            if (!g_invTableGlobal) EnsureTablesResolved();
             if (!g_invTableGlobal) return false;
             uintptr_t table = 0;
             if (!ReadPtr(g_invTableGlobal, &table) || table < kMinPointer) return false;
@@ -4655,27 +4849,25 @@ namespace trinity::game
             const uint32_t count = view.count;
 
             static std::vector<uint16_t> s_origTableMax;
-            static std::vector<uint16_t> s_origTableDef;
-            static bool s_tableMaxCaptured = false;
+            static std::vector<uint8_t>  s_origTableCaptured;
 
-            if (!s_tableMaxCaptured || s_origTableMax.size() != count)
+            if (s_origTableMax.size() != count)
             {
                 s_origTableMax.assign(count, 0);
-                s_origTableDef.assign(count, 0);
-                for (uint32_t row = 0; row < count; ++row)
-                {
-                    uintptr_t def = 0;
-                    if (!DefForRow(g_invTableGlobal, static_cast<uint16_t>(row), &def)) continue;
-                    uint16_t m = 0, d = 0;
-                    Read16(def + InventoryMaxOffset(), &m);
-                    Read16(def + InventoryDefaultOffset(), &d);
-                    s_origTableMax[row] = m;
-                    s_origTableDef[row] = d;
-                }
-                s_tableMaxCaptured = true;
+                s_origTableCaptured.assign(count, 0);
             }
 
-            const uint16_t targetM = enable ? ((value > 700) ? 700 : value) : 0;
+            // PE 1.0.0.4090 engine hard cap g_MaxInventorySlots (0x1470390A8) = 1460.
+            // Only raise _maxSlotCount (+0x12) so VaryExpand never rejects with
+            // Error 298648703, and NEVER clobber _defaultSlotCount (+0x0E):
+            //  - Keeping _defaultSlotCount vanilla lets OverrideExpandForType
+            //    compute exact non-zero expansion counts (e.g. target=120 -> expand=70
+            //    on a 50-slot pack, instead of forcing 240).
+            //  - TU 2.07 InventoryInfo rows TTL-evict after 30s (0x1405c94fe) and
+            //    reload vanilla _defaultSlotCount from disk; keeping bucket[+0x1A]
+            //    as the real expansion keeps bucket[+0x14] = origDef + expand
+            //    rock-solid across TTL reloads and realtime UI refreshes.
+            const uint16_t targetM = enable ? ((value > 1460) ? 1460 : value) : 0;
             bool any = false;
             static ULONGLONG s_lastTableLog = 0;
             const ULONGLONG nowT = GetTickCount64();
@@ -4686,36 +4878,28 @@ namespace trinity::game
             {
                 uintptr_t def = 0;
                 if (!DefForRow(g_invTableGlobal, static_cast<uint16_t>(row), &def)) continue;
-                const uint16_t finalM = enable ? ((targetM > s_origTableMax[row]) ? targetM : s_origTableMax[row]) : s_origTableMax[row];
-                // Skip rows already at the target (mul0/Trinity b12b614 pattern):
-                // re-writing the same value every 100ms tick churns the table
-                // the transaction validator checksums for no benefit.
-                // NOTE: the skip must not fall through past the _defaultSlotCount
-                // write - rows whose vanilla max exceeds the target (CampWareHouse
-                // 1000) hit curM == finalM on the first apply and left def at its
-                // vanilla value forever (live: row 7 stuck at def=240).
-                uint16_t curM = 0, curD = 0;
-                const bool maxOk = Read16(def + InventoryMaxOffset(), &curM) && curM == finalM;
-                uint16_t finalD = enable ? finalM : s_origTableDef[row];
-                const bool defOk = Read16(def + InventoryDefaultOffset(), &curD) && curD == finalD;
-                if (maxOk && defOk)
+                uint16_t curM = 0;
+                if (!Read16(def + InventoryMaxOffset(), &curM)) continue;
+                // Capture lazily per row so rows evicted during an earlier pass
+                // are recorded with their genuine vanilla max once loaded.
+                if (!s_origTableCaptured[row])
+                {
+                    s_origTableMax[row] = curM;
+                    s_origTableCaptured[row] = 1;
+                }
+                const uint16_t finalM = enable
+                    ? ((targetM > s_origTableMax[row]) ? targetM : s_origTableMax[row])
+                    : s_origTableMax[row];
+                if (curM == finalM)
                     continue;
-                if (!maxOk && Write16(def + InventoryMaxOffset(), finalM))
-                    any = true;
-                // The storage UI renders "used / _defaultSlotCount" (+0x48), not
-                // /_maxSlotCount. Live-confirmed on TU 2.04.02: every table max
-                // and bucket cap showed 700 while the game still displayed
-                // 156/240. Raise the default column too, so the denominator the
-                // player actually sees follows the raised cap.
-                if (Read16(def + InventoryDefaultOffset(), &curD) && curD != finalD &&
-                    Write16(def + InventoryDefaultOffset(), finalD))
+                if (Write16(def + InventoryMaxOffset(), finalM))
                 {
                     any = true;
                     ++rowsWritten;
                 }
             }
             if (logTable && rowsWritten > 0)
-                LOG("inventory: slot table: %d/%u row(s) set to def=%u.",
+                LOG("inventory: slot table: %d/%u row(s) maxSlotCount raised to >=%u.",
                     rowsWritten, static_cast<unsigned>(count),
                     static_cast<unsigned>(targetM));
             return any;
@@ -4724,13 +4908,13 @@ namespace trinity::game
 
     bool Inventory::SetAllSlotSizes(bool enable, int value)
     {
-        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return false;
+        if (!InventoryWritesAllowed()) return false;
         if (value < 1) value = 1;
-        if (value > 700) value = 700;
+        if (value > 1460) value = 1460;
         const uint16_t v = static_cast<uint16_t>(value);
 
         bool any = false;
-        if (SetAllTableMaxSlots(enable, v)) any = true; // Sets InventoryInfo table denominator so UI renders 700!
+        if (SetAllTableMaxSlots(enable, v)) any = true;
         if (ModernInfo())
         {
             NativeAddPair pair{};
@@ -4739,6 +4923,17 @@ namespace trinity::game
                 if (ApplyNativePairSlotCap(pair, true, enable, v)) any = true;
                 if (ApplyNativePairSlotCap(pair, false, enable, v)) any = true;
             }
+            else
+            {
+                // Fallback if client-registry pair is temporarily unresolved:
+                // still update live client/server holders in real time instead
+                // of deferring until a save reload.
+                if (ApplySlotCapToHolder(CurrentHolder(), enable, v)) any = true;
+                if (ApplySlotCapToHolder(ServerHolder(), enable, v)) any = true;
+            }
+            // InvSetExpandSlots lazy-loads any TTL-evicted InventoryInfo rows;
+            // re-stamp _maxSlotCount so freshly loaded rows allow up to v.
+            if (enable && SetAllTableMaxSlots(true, v)) any = true;
         }
         else
         {
@@ -4759,13 +4954,13 @@ namespace trinity::game
     }
 
     // TABLE half only - plain u16 writes into the InventoryInfo rows, safe from
-    // any thread (the menu calls it from the render thread). The next save load
-    // builds its buckets from these rows.
+    // any thread (the menu calls it from the render thread). Raises _maxSlotCount
+    // immediately so the next save load or game-thread bucket apply passes VaryExpand.
     void Inventory::StampSlotTableForLoad(int value)
     {
         if (!InventoryWritesAllowed()) return;
         if (value < 1) value = 1;
-        if (value > 700) value = 700;
+        if (value > 1460) value = 1460;
         __try { SetAllTableMaxSlots(true, static_cast<uint16_t>(value)); }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
@@ -4781,6 +4976,70 @@ namespace trinity::game
 
     namespace
     {
+        bool VerifyItemInfoLazyLoader(uintptr_t fn)
+        {
+            if (!fn || !info_keys_detail::Executable(fn)) return false;
+            // Exact verified PE 4014 prologue for ItemInfoTable::GetOrLoadRow (0x1403F0F50):
+            //   mov [rsp+8],rbx; mov [rsp+18],rbp; mov [rsp+20],rsi; push rdi; sub rsp,30;
+            //   mov ebp,edx; mov rsi,rcx; cmp edx,[rcx+20]
+            static constexpr uint8_t kPrologue[28] = {
+                0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18,
+                0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x30,
+                0x8B, 0xEA, 0x48, 0x8B, 0xF1, 0x3B, 0x51, 0x20
+            };
+            uint8_t bytes[sizeof(kPrologue)]{};
+            return mem::ReadBytes(fn, bytes, sizeof(bytes)) &&
+                   std::memcmp(bytes, kPrologue, sizeof(kPrologue)) == 0;
+        }
+
+        void ResolveItemInfoLazyLoader()
+        {
+            if (oItemInfoGetOrLoadRow || !ModernInfo()) return;
+            uintptr_t candidate = 0;
+            if (oBucketTypeForItem)
+            {
+                const uintptr_t base = reinterpret_cast<uintptr_t>(oBucketTypeForItem);
+                uint8_t ins[10]{};
+                // oBucketTypeForItem + 0x26: mov rcx, [rip+itemTable]; mov edx, ebx; call GetOrLoadRow
+                if (mem::ReadBytes(base + 0x26, ins, sizeof(ins)) &&
+                    ins[0] == 0x48 && ins[1] == 0x8B && ins[2] == 0x0D &&
+                    ins[7] == 0x8B && ins[8] == 0xD3 && ins[9] == 0xE8)
+                {
+                    candidate = mem::ResolveCall(base + 0x2F);
+                }
+            }
+            if (!VerifyItemInfoLazyLoader(candidate))
+            {
+                candidate = 0;
+                if (mem::CountMatches(kSig_ItemInfoGlobal_TU207, 2) == 1)
+                {
+                    const uintptr_t site = mem::FindPattern(kSig_ItemInfoGlobal_TU207);
+                    if (site) candidate = mem::ResolveCall(site + 20);
+                }
+            }
+            if (VerifyItemInfoLazyLoader(candidate))
+            {
+                oItemInfoGetOrLoadRow = reinterpret_cast<ItemInfoGetOrLoadRow_t>(candidate);
+                LOG_OK("inventory: TU2.07 ItemInfo lazy-row loader resolved @ %p.", reinterpret_cast<void*>(candidate));
+            }
+        }
+
+        bool ValidModernItemRow(uint16_t typeId)
+        {
+            if (!ModernInfo() || !oItemInfoGetOrLoadRow || !g_itemTableGlobal ||
+                !typeId || typeId == kInvSlot_EmptyType)
+                return false;
+            uintptr_t table = 0;
+            InfoTableView view{};
+            return ReadPtr(g_itemTableGlobal, &table) && table >= kMinPointer &&
+                   ReadInfoTable(table, view, true) && typeId < view.count;
+        }
+
+        // Game-thread only: materializes lazy-unloaded ItemInfo rows for the
+        // upcoming queued single/bulk adds right before RunPendingAdd/CommitAdd
+        // runs. Defined below alongside the add queues.
+        void MaterializeQueuedItemDefs();
+
         void RunPendingAdd(); // defined below, with the add-item path
 
         struct TrackedItemState
@@ -5004,24 +5263,25 @@ namespace trinity::game
             // already stamped, or the UI renders the vanilla denominator until
             // the next save reload (live: toggle at 06:34, load 07:00, UI still
             // 50; reload 07:02, UI 700 - table was 700 the whole time).
-            // Consume a UI toggle request first, immediately: the toggle only
-            // raises g_slotDirty (render thread), the apply itself happens here.
-            if (g_slotDirty.exchange(false, std::memory_order_acq_rel) &&
-                !g_commitActive.load(std::memory_order_acquire))
+            // Consume a UI toggle or value-change request immediately on the game thread,
+            // and keep buckets & TTL-reloaded InventoryInfo rows synced without needing a save reload.
+            static ULONGLONG s_lastSlotTick = 0;
+            const bool slotDirty = g_slotDirty.exchange(false, std::memory_order_acq_rel);
+            const bool slotStateChanged = st.invSlotSize && (!g_slotApplied || g_slotAppliedVal != st.invSlotSizeVal);
+            if ((slotDirty || slotStateChanged) && !g_commitActive.load(std::memory_order_acquire))
             {
-                static ULONGLONG s_lastSlotTick = 0;
                 s_lastSlotTick = GetTickCount64();
                 if (Inventory::SetAllSlotSizes(st.invSlotSize != 0, st.invSlotSizeVal))
                 {
                     g_slotApplied    = (st.invSlotSize != 0);
                     g_slotAppliedVal = st.invSlotSizeVal;
+                    Inventory::ForceRefresh();
                 }
             }
             if (st.invSlotSize && !g_commitActive.load(std::memory_order_acquire))
             {
-                static ULONGLONG s_lastSlotTick = 0;
                 const ULONGLONG now = GetTickCount64();
-                const ULONGLONG cadence = Player::Ready() ? 1000 : 4000;
+                const ULONGLONG cadence = Player::Ready() ? 500 : 2000;
                 if (now - s_lastSlotTick >= cadence)
                 {
                     s_lastSlotTick = now;
@@ -5035,7 +5295,10 @@ namespace trinity::game
             else if (g_slotApplied)
             {
                 if (Inventory::SetAllSlotSizes(false, 0))
+                {
                     g_slotApplied = false;
+                    Inventory::ForceRefresh();
+                }
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -5149,7 +5412,7 @@ namespace trinity::game
 
     void Inventory::Tick()
     {
-        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return;
+        if (!InventoryWritesAllowed()) return;
         static std::atomic_flag busy = ATOMIC_FLAG_INIT;
         if (busy.test_and_set(std::memory_order_acquire)) return;
         __try
@@ -5159,6 +5422,7 @@ namespace trinity::game
             // 2.04.02: Add Item still ran (first in the impl) while Stack/Slot
             // Size silently stopped applying. Isolating the frames keeps the
             // other features alive and makes the broken one obvious in logs.
+            __try { MaterializeQueuedItemDefs(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
             __try { RunPendingAdd(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
             __try { InventoryTickTracker(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
             // Live-memory add watcher: pure reads, catches the game's own adds
@@ -5858,7 +6122,7 @@ namespace trinity::game
     bool Inventory::SwitchRealm(uint8_t value, RealmState& previous)
     {
         previous = {};
-        if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return false;
+        if (!InventoryWritesAllowed()) return false;
         const uintptr_t heapFlag = RealmHeapFlagAddr();
         if (!heapFlag) return false;
         return detail::SwitchRealmBytes(heapFlag, RealmGlobalsFlagAddr(heapFlag), value, previous);
@@ -5868,6 +6132,20 @@ namespace trinity::game
     {
         if (!previous.heapFlag) return false;
         return detail::RestoreRealmBytes(previous);
+    }
+
+    bool Inventory::HasNotificationContext()
+    {
+        const uintptr_t heapFlag = RealmHeapFlagAddr();
+        if (!heapFlag || core::GetGameVersion().revision < 4014 || heapFlag < kTls_RealmHeap_TU207)
+            return false;
+        const uintptr_t tls = heapFlag - kTls_RealmHeap_TU207;
+        uint8_t globalsVal = 0;
+        uintptr_t serializer = 0;
+        // Native PacketA16 publisher requires server-realm globals (TLS+0x1FB == 1)
+        // AND a live engine notification serializer at TLS+0x260.
+        return RawRead8(tls + kTls_RealmGlobals_TU207, &globalsVal) && globalsVal == 1 &&
+               RawReadPtr(tls + 0x260, &serializer) && serializer != 0;
     }
 
     namespace
@@ -5996,7 +6274,8 @@ namespace trinity::game
         int AddInRealm(uintptr_t holder, uintptr_t container, uintptr_t bucket,
                        uint16_t typeId, int64_t qty, int64_t id, uintptr_t def, const char* realm)
         {
-            if (!core::GetGameVersion().isSupported || core::GetGameVersion().revision > 4014) return 0;
+            if (!core::GetGameVersion().isSupported ||
+                (core::GetGameVersion().revision > 4014 && core::GetGameVersion().revision != 4090)) return 0;
             const bool tu204 = core::GetGameVersion().revision >= 3400;
             const bool tu207 = ModernInfo();
             if (tu207 && (!oItemValueCtor || !oItemValueDtor || !oHolderInsert || !oCommitPlacement207 ||
@@ -6021,7 +6300,7 @@ namespace trinity::game
                 if (Read16(bucket + kOff_InvBucket_UsedSlots, &used) &&
                     Read16(bucket + kOff_InvBucket_MaxSlots, &maxS) && used >= maxS)
                 {
-                    const uint16_t targetCap = (used + 64 > 700) ? 700 : static_cast<uint16_t>(used + 64);
+                    const uint16_t targetCap = (used + 64 > 1460) ? 1460 : static_cast<uint16_t>(used + 64);
                     ApplySlotCapToHolder(holder, true, targetCap);
                 }
             }
@@ -6856,7 +7135,8 @@ namespace trinity::game
         bool CommitAdd(uint16_t typeId, int64_t qty)
         {
             const uint16_t revision = core::GetGameVersion().revision;
-            if (!core::GetGameVersion().isSupported || revision > 4014 || !typeId || typeId == kInvSlot_EmptyType || qty <= 0)
+            if (!core::GetGameVersion().isSupported || (revision > 4014 && revision != 4090) ||
+                !typeId || typeId == kInvSlot_EmptyType || qty <= 0)
             {
                 LOG_WARN("inventory: add item %u x%lld - unsupported version or invalid queued request.", typeId, static_cast<long long>(qty));
                 return false;
@@ -7241,6 +7521,54 @@ namespace trinity::game
             }
             RunBulkAdd();
         }
+
+        void TryLoadItemInfoRow(uintptr_t table, uint32_t row)
+        {
+            if (!oItemInfoGetOrLoadRow || table < kMinPointer) return;
+            __try
+            {
+                oItemInfoGetOrLoadRow(reinterpret_cast<void*>(table), row);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+
+        void MaterializeQueuedItemDefs()
+        {
+            if (!ModernInfo() || !oItemInfoGetOrLoadRow) return;
+            EnsureTablesResolved();
+            if (!g_itemTableGlobal) return;
+
+            uint16_t ids[24]{};
+            int n = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_singleAddMutex);
+                for (size_t i = 0; i < g_singleAddQueue.size() && n < 20; ++i)
+                    ids[n++] = g_singleAddQueue[i].typeId;
+            }
+            if (g_bulkActive.load(std::memory_order_acquire))
+            {
+                std::lock_guard<std::mutex> lk(g_bulkMutex);
+                const size_t sz = g_bulkQueue.size();
+                for (size_t i = 0; i < 4 && i < sz && n < 24; ++i)
+                    ids[n++] = g_bulkQueue[sz - 1 - i].typeId;
+            }
+            if (!n) return;
+
+            uintptr_t table = 0;
+            InfoTableView view{};
+            if (!ReadPtr(g_itemTableGlobal, &table) || table < kMinPointer ||
+                !ReadInfoTable(table, view, true))
+                return;
+
+            for (int i = 0; i < n; ++i)
+            {
+                const uint16_t tid = ids[i];
+                if (!tid || tid == kInvSlot_EmptyType || tid >= view.count) continue;
+                uintptr_t def = 0;
+                if (DefForRow(g_itemTableGlobal, tid, &def)) continue;
+                TryLoadItemInfoRow(table, static_cast<uint32_t>(tid));
+            }
+        }
     }
 
     // Quantity-only propagation into every parallel pack copy (definition of
@@ -7479,21 +7807,104 @@ namespace trinity::game
         return true;
     }
 
+    Inventory::LiveItemProbe Inventory::ProbeLiveItemByKey(const char* key, bool checkOwned)
+    {
+        LiveItemProbe probe{};
+        if (!key || !key[0]) return probe;
+        if (ModernInfo())
+        {
+            EnsureTablesResolved();
+            ResolveItemInfoLazyLoader();
+            probe.canLazyLoad = (oItemInfoGetOrLoadRow != nullptr);
+            uint32_t actualKey = 0;
+            const uintptr_t world = Player::GetControlledOwner();
+            uint16_t row = UINT16_MAX;
+            uintptr_t table = 0;
+            if (!ResolveAuthoredInfoKey(InfoKeyTable::Item, key, actualKey) ||
+                !ReadPtr(g_itemTableGlobal, &table) || !ResolveInfoRowByKey(table, actualKey, row) ||
+                !row || row == kInvSlot_EmptyType || world != Player::GetControlledOwner())
+                return probe;
+
+            probe.actualKey = actualKey;
+            probe.registered = true;
+            probe.typeId = row;
+
+            uintptr_t def = 0;
+            uint32_t residentKey = 0;
+            if (DefForRow(g_itemTableGlobal, row, &def) && Read32(def, &residentKey) && residentKey == actualKey)
+                probe.cached = true;
+
+            if (checkOwned)
+                probe.owned = IsTypeIdOwned(row);
+            return probe;
+        }
+
+        const uint16_t tid = FindTypeIdByKey(key);
+        if (tid)
+        {
+            probe.typeId = tid;
+            probe.registered = true;
+            probe.cached = true;
+            if (checkOwned) probe.owned = IsTypeIdOwned(tid);
+        }
+        return probe;
+    }
+
+    Inventory::LiveDlcRuntimeInfo Inventory::GetLiveDlcRuntimeInfo()
+    {
+        LiveDlcRuntimeInfo info{};
+        EnsureTablesResolved();
+        ResolveItemInfoLazyLoader();
+        info.lazyLoaderReady = (oItemInfoGetOrLoadRow != nullptr);
+        info.locMgrReady = (g_locMgrGlobal != 0);
+
+        if (g_itemTableGlobal)
+        {
+            uintptr_t table = 0;
+            InfoTableView view{};
+            if (ReadPtr(g_itemTableGlobal, &table) && table >= kMinPointer &&
+                ReadInfoTable(table, view, core::GetGameVersion().revision >= 4014))
+            {
+                info.itemTableReady = true;
+                info.itemTableRows = view.count;
+                uint32_t cached = 0;
+                for (uint32_t i = 0; i < view.count; ++i)
+                    if (view.Row(i) >= kMinPointer) ++cached;
+                info.itemTableCachedRows = cached;
+            }
+        }
+
+        if (ModernInfo())
+        {
+            static bool s_gvSearched = false;
+            if (!s_gvSearched)
+            {
+                s_gvSearched = true;
+                g_gvTableGlobal = FindTableGlobal("GamePlayVariableInfo");
+            }
+            if (g_gvTableGlobal)
+            {
+                uintptr_t table = 0;
+                InfoTableView view{};
+                if (ReadPtr(g_gvTableGlobal, &table) && table >= kMinPointer &&
+                    ReadInfoTable(table, view, true))
+                {
+                    info.gvTableReady = true;
+                    info.gvTableRows = view.count;
+                }
+            }
+        }
+        return info;
+    }
+
     uint16_t Inventory::FindTypeIdByKey(const char* key)
     {
         if (!key || !key[0]) return 0;
         if (ModernInfo())
         {
-            EnsureTablesResolved();
-            uint32_t actualKey = 0, residentKey = 0;
-            const uintptr_t world = Player::GetControlledOwner();
-            uint16_t row = UINT16_MAX;
-            uintptr_t table = 0, def = 0;
-            if (!ResolveAuthoredInfoKey(InfoKeyTable::Item, key, actualKey) ||
-                !ReadPtr(g_itemTableGlobal, &table) || !ResolveInfoRowByKey(table, actualKey, row) ||
-                !row || !DefForRow(g_itemTableGlobal, row, &def) || !Read32(def, &residentKey) ||
-                residentKey != actualKey || world != Player::GetControlledOwner()) return 0;
-            return row;
+            const LiveItemProbe probe = ProbeLiveItemByKey(key, false);
+            if (!probe.registered || !probe.typeId) return 0;
+            return (probe.cached || probe.canLazyLoad) ? probe.typeId : 0;
         }
         BuildCatalog();
         for (const auto& g : g_catalog)
@@ -8133,7 +8544,7 @@ namespace trinity::game
         if (qty < 1) return false;
         if (typeId == kInvSlot_EmptyType || typeId == 0) return false;
         uintptr_t def = 0;
-        if (!DefForRow(g_itemTableGlobal, typeId, &def)) return false; // unknown item
+        if (!DefForRow(g_itemTableGlobal, typeId, &def) && !ValidModernItemRow(typeId)) return false; // unknown item
         {
             std::lock_guard<std::mutex> lk(g_singleAddMutex);
             g_singleAddQueue.push_back({ typeId, qty });
@@ -8163,7 +8574,7 @@ namespace trinity::game
             const uint16_t tid = typeIds[i];
             if (tid == kInvSlot_EmptyType || tid == 0) continue;
             uintptr_t def = 0;
-            if (!DefForRow(g_itemTableGlobal, tid, &def)) continue; // unknown item
+            if (!DefForRow(g_itemTableGlobal, tid, &def) && !ValidModernItemRow(tid)) continue; // unknown item
             batch.push_back({ tid, qtyEach });
         }
         if (batch.empty()) return false;
@@ -8752,7 +9163,7 @@ namespace trinity::game
     bool Inventory::SetNoBounty(bool enable)
     {
         if (!InventoryWritesAllowed()) return false;
-        if (core::GetGameVersion().revision == 4014) return TickBounty4014(enable);
+        if (core::GetGameVersion().revision == 4014 || core::GetGameVersion().revision == 4090) return TickBounty4014(enable);
         // Gating safety: Do NOT modify table definitions during startup / main menu.
         // Wait until player is loaded into world so entity combat flags are not corrupted.
         if (!Player::Ready() && enable)

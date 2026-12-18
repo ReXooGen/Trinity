@@ -69,13 +69,18 @@ namespace trinity::game
     //   +0x30 : int64  cap (max) - the value the "is full" flag compares against
     // The commit clamps current DOWNWARD only (a target above current is
     // ignored), so raising a stat requires writing the fields directly.
-    inline constexpr uintptr_t kOff_StatEntry_Type    = 0x00; // int32
-    inline constexpr uintptr_t kOff_StatEntry_Current = 0x08; // int64 absolute current
-    inline constexpr uintptr_t kOff_StatEntry_Base    = 0x18; // int64 base
-    inline constexpr uintptr_t kOff_StatEntry_Norm    = 0x20; // int64 current - base
-    inline constexpr uintptr_t kOff_StatEntry_Floor   = 0x28; // int64 lower clamp
-    inline constexpr uintptr_t kOff_StatEntry_Cap     = 0x30; // int64 max / cap
-    inline constexpr uintptr_t kSizeof_StatEntry      = 0x90; // stride between entries
+    inline constexpr uintptr_t kOff_StatEntry_Type       = 0x00; // u16 statusRow (PE4014+) / int32 type
+    inline constexpr uintptr_t kOff_StatEntry_Current    = 0x08; // int64 absolute current at LastTime
+    inline constexpr uintptr_t kOff_StatEntry_Rate       = 0x10; // int64 signed continuous rate (<0 drain, >0 regen)
+    inline constexpr uintptr_t kOff_StatEntry_Base       = 0x18; // int64 base / normal max
+    inline constexpr uintptr_t kOff_StatEntry_Norm       = 0x20; // int64 overflow above base (max = Base + Norm on PE4014+)
+    inline constexpr uintptr_t kOff_StatEntry_Floor      = 0x28; // int64 lower clamp
+    inline constexpr uintptr_t kOff_StatEntry_Cap        = 0x30; // int64 max / cap (exhaust recovery threshold on PE4014+)
+    inline constexpr uintptr_t kOff_StatEntry_LastTime   = 0x38; // uint64 last commit/eval timestamp (PE4014+)
+    inline constexpr uintptr_t kOff_StatEntry_RecovDelay = 0x40; // uint64 exhaustion regen delay timestamp (PE4014+)
+    inline constexpr uintptr_t kOff_StatEntry_Remainder  = 0x50; // int16 sub-tick fractional remainder (PE4014+)
+    inline constexpr uintptr_t kOff_StatEntry_Exhausted  = 0x52; // uint8 exhausted state flag (PE4014+)
+    inline constexpr uintptr_t kSizeof_StatEntry         = 0x90; // stride between entries
 
 
     // A character's stat entries form ONE contiguous 0x90-stride array with
@@ -151,6 +156,20 @@ namespace trinity::game
     // OBSOLETE in TU 2.02.00 (0 hits in final scan; kept for reference).
     inline constexpr const char* kSig_StatCommit_Legacy =
         "48 89 5C 24 10 55 56 57 48 83 EC 20 48 8B 59 18 41 0F B7 E9 48 03 59 20 48 89 D6 48 89 CF 4C 39 C3";
+
+    // TU 2.07+ (PE 4090 verified unique @ 0x141A16490): dynamic pool evaluator.
+    //   int64_t* __fastcall StatEvaluate(void* entry, int64_t* outVal, uint64_t nowTime, int16_t* outRem)
+    // Continuous drains (swimming Stamina row 25, diving Breath row 27, Ship Sink row 84)
+    // evaluate Current + Rate * (nowTime - LastTime) / 100 here without calling StatCommit each frame.
+    inline constexpr const char* kSig_StatEvaluate_TU207 =
+        "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B FA 48 8B D9 0F B7 11 4D 8B";
+
+    // TU 2.07+ (PE 4090 verified unique @ 0x141A0EE40): unified status reader.
+    //   int64_t* __fastcall StatGetValue(void* statRoot, int64_t* outVal, uint16_t statusRow, uint64_t nowTime)
+    // Reads rate stats (flag +0x16 == 0, e.g. SwimSpeedRate row 16 where 1,000,000,000 == 1.0x)
+    // from [statRoot+0x18], and delegates dynamic pools to StatEvaluate.
+    inline constexpr const char* kSig_StatGetValue_TU207 =
+        "48 89 5C 24 08 48 89 6C 24 10 56 57 41 56 48 83 EC 20 41 0F B7 D8 48 8B FA 48 8B F1 8B D3 48 8B 0D ?? ?? ?? ?? 4D 8B F1 8B EB E8";
 
     // --- Damage multipliers: hook the damage-apply dispatcher ---------------
     // One level above pa_StatCommit sits a per-status "apply signed delta"
@@ -373,12 +392,14 @@ namespace trinity::game
     // push r14. Unique match in this build.
     inline constexpr const char* kSig_MoveUpdate =
         "48 8B C4 4C 89 48 ? 48 89 50 ? 55 41 56";
-    inline constexpr uintptr_t kOff_MoveOwner_Position = 0x90; // x,y,z,w f32
+    inline constexpr uintptr_t kOff_MoveOwner_Position      = 0x90; // x,y,z,w f32
     // The integrator writes the frame's velocity back to +0xD0 (it computes
     // new position = pos + velocity and stores the velocity at [a1+208]).
     // Zeroing this while pinning a teleport keeps the integrator from flinging
     // the proxy on the next tick.
-    inline constexpr uintptr_t kOff_MoveOwner_Velocity = 0xD0; // x,y,z,w f32
+    inline constexpr uintptr_t kOff_MoveOwner_Velocity      = 0xD0; // x,y,z,w f32
+    inline constexpr uintptr_t kOff_MoveOwner_PrevVel       = 0xE0; // x,y,z,w f32 (m_previousVelocity)
+    inline constexpr uintptr_t kOff_MoveOwner_ManifoldCount = 0x20; // int32 m_manifold.getSize() (verified @ 0x143E82F2F)
 
     // --- Super Jump: scale the integrator's INPUT velocity -------------------
     // Scales the up component of the desired-velocity vector at +0xC0
@@ -639,6 +660,28 @@ namespace trinity::game
     // 0x146767930. Never used as a unique pattern; do not pin.
     inline constexpr const char* kSig_MarkerOriginPrefix =
         "C5 F8 5C 05";
+
+    // TU 2.07+ (PE 4090 verified unique @ 0x143EFF40B): world-origin sector writer.
+    // Writes the authoritative 16-byte world origin block:
+    //   +0x00/+0x08/+0x10 : vmovss [rip+disp], xmm8 -> originOffsetX/Y/Z (float[3])
+    //   +0x18 (7B)        : mov word ptr [rip+disp], si   -> int16 originSectorX
+    //   +0x1F (8B)        : mov word ptr [rip+disp], r12w -> int16 originSectorZ
+    // Each sector is 1000.0f units wide (verified at 0x143EFF43A & 0x148E7F3E0).
+    inline constexpr const char* kSig_OriginSector_TU207 =
+        "C5 7A 11 05 ?? ?? ?? ?? C5 7A 11 05 ?? ?? ?? ?? C5 7A 11 05 ?? ?? ?? ?? 66 89 35 ?? ?? ?? ?? 66 44 89 25";
+
+    // TU 2.07+ (PE 4090 verified unique 1/1 @ 0x143F05E90): native world-space physics raycast.
+    // Automatically converts world-space origin/end into Havok local space using [0x147096030].
+    //   bool __fastcall RaycastWorld(void* unusedThis, uint32_t layer, uint8_t flag,
+    //                                const float* originWorld, const float* dir, float maxDist,
+    //                                float* outHitDist, float* outNormal, uint8_t* outIsTerrain)
+    // Callers verified @ 0x14141324C & 0x140C844FA; collision layer enum verified @ 0x142A52800.
+    inline constexpr const char* kSig_RaycastWorld_TU207 =
+        "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 55 41 56 41 57 "
+        "48 81 EC 00 02 00 00 C5 F8 29 70 D8";
+    inline constexpr uintptr_t kOff_RaycastWorld_PhysicsObjRip = 0x17E; // mov rax, [rip+disp32] -> &g_physicsWorld
+    inline constexpr uint32_t  kQueryLayer_Terrain             = 0x56u; // Query_Terrain
+    inline constexpr uint32_t  kQueryLayer_TerrainWithWater    = 0x5Fu; // Query_TerrainWithWater
 
     // TU 2.02.00 verified (unique @ 0x1435CA7CB, inside the TU 2.02 locomotion
     // helper, same function family as kSig_LocoStepper @ 0x1435C40A0):
@@ -1506,6 +1549,11 @@ namespace trinity::game
         "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 70 4D 8B E1 4D 8B F0 48 8B FA 48 8B D9 33 F6";
     inline constexpr const char* kSig_BountyRegisterCaller4014 =
         "48 8B 85 60 03 00 00 48 89 44 24 28 0F B6 85 58 03 00 00 88 44 24 20 4C 8B 8D 50 03 00 00 4D 8B C5 49 8B D7 48 8B CE E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ??";
+    // PE 4090 verified unique @ 0x14E3822B0: ServerBountyComponent::vtable+0x140 tick.
+    // Runs on the genuine server thread (TLS+0x1FB == 1, TLS+0x260 != NULL) with no locks held,
+    // allowing g_clearBounty4014 to publish PacketA16 cleanly to clear client Wanted HUD and guards.
+    inline constexpr const char* kSig_BountyServerTick4014 =
+        "48 89 5C 24 08 57 48 83 EC 40 48 89 CB E8 ?? ?? ?? ?? 84 C0 74 5B 48 8B 4B 08 48 8D";
 
     // --- Wanted level & Bounty (WantedInfo table & Crime Evaluator hook) ----
     // _increasePrice is how much a crime adds to your bounty (WantedInfo+0x18).

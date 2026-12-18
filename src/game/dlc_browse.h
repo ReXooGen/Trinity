@@ -2,11 +2,15 @@
 
 #include "dlc_catalog.h"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
 #include <initializer_list>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace trinity::game::dlc::browse
 {
@@ -174,7 +178,11 @@ namespace trinity::game::dlc::browse
 
         inline std::string_view StripType(std::string_view s)
         {
-            constexpr std::string_view prefixes[] = {"ItemGroupInfo_Tab_", "ItemGroupInfo_SubCategory_", "ItemGroupInfo_", "QuestGauge_", "Region_", "Quest_", "Vehicle_", "Item_"};
+            constexpr std::string_view prefixes[] = {
+                "ItemGroupInfo_Tab_", "ItemGroupInfo_SubCategory_", "ItemGroupInfo_",
+                "HousingGroup_Collection_", "HousingGroup_", "PlatformAchievement_",
+                "DropSet_", "QuestGauge_", "Region_", "Quest_", "Vehicle_", "Item_"
+            };
             for (auto prefix : prefixes) if (s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix) return s.substr(prefix.size());
             return s;
         }
@@ -257,5 +265,173 @@ namespace trinity::game::dlc::browse
             return detail::HasResolvedRefMatching(catalog, record, "Parent quest", "questinfo", [](std::string_view s) { return detail::ExpansionOrMaritime(s); }) ? 2 : 0;
         }
         return 0;
+    }
+
+    // --- Ordering and presentation -------------------------------------------
+    // Natural order: ASCII case-folded, separator runs collapsed, digit runs
+    // compared by value so "Station 2" sorts before "Station 10". Equality
+    // means the same folded spelling; callers add a stable tie-break.
+    inline int CompareNatural(std::string_view a, std::string_view b)
+    {
+        size_t i = 0, j = 0;
+        for (;;)
+        {
+            while (i < a.size() && detail::Sep(a[i])) ++i;
+            while (j < b.size() && detail::Sep(b[j])) ++j;
+            const bool aEnd = i == a.size(), bEnd = j == b.size();
+            if (aEnd || bEnd) return aEnd == bEnd ? 0 : (aEnd ? -1 : 1);
+
+            if (detail::Digit(a[i]) && detail::Digit(b[j]))
+            {
+                size_t ae = i, be = j;
+                while (ae < a.size() && detail::Digit(a[ae])) ++ae;
+                while (be < b.size() && detail::Digit(b[be])) ++be;
+                size_t as = i, bs = j;
+                while (as + 1 < ae && a[as] == '0') ++as;
+                while (bs + 1 < be && b[bs] == '0') ++bs;
+                const size_t al = ae - as, bl = be - bs;
+                if (al != bl) return al < bl ? -1 : 1;
+                for (size_t k = 0; k < al; ++k)
+                    if (a[as + k] != b[bs + k]) return a[as + k] < b[bs + k] ? -1 : 1;
+                if (ae - i != be - j) return (ae - i) < (be - j) ? -1 : 1; // leading zeros
+                i = ae;
+                j = be;
+                continue;
+            }
+
+            const auto fold = [](char c) {
+                return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+            };
+            const unsigned char ca = static_cast<unsigned char>(fold(a[i]));
+            const unsigned char cb = static_cast<unsigned char>(fold(b[j]));
+            if (ca != cb) return ca < cb ? -1 : 1;
+            ++i;
+            ++j;
+        }
+    }
+
+    // Sort record ids by Display() label (CompareNatural), tie-break by authored
+    // name and numeric key so page boundaries are deterministic.
+    inline void SortByLabel(const std::vector<Record>& records, std::vector<uint32_t>& ids)
+    {
+        if (ids.size() < 2) return;
+        struct Keyed
+        {
+            std::string label;
+            uint32_t id = 0;
+        };
+        std::vector<Keyed> keyed;
+        keyed.reserve(ids.size());
+        for (uint32_t id : ids)
+        {
+            Keyed entry;
+            entry.id = id;
+            if (id < records.size()) Display(entry.label, records[id], {});
+            keyed.push_back(std::move(entry));
+        }
+        std::sort(keyed.begin(), keyed.end(), [&records](const Keyed& l, const Keyed& r) {
+            int cmp = CompareNatural(l.label, r.label);
+            if (cmp) return cmp < 0;
+            if (l.id >= records.size() || r.id >= records.size()) return l.id < r.id;
+            const Record& a = records[l.id];
+            const Record& b = records[r.id];
+            cmp = CompareNatural(a.name, b.name);
+            if (cmp) return cmp < 0;
+            if (a.name != b.name) return a.name < b.name;
+            if (a.key != b.key) return a.key < b.key;
+            return l.id < r.id;
+        });
+        for (size_t k = 0; k < keyed.size(); ++k) ids[k] = keyed[k].id;
+    }
+
+    // Human group/category label. The engine's authored group path never
+    // reaches the list: tabs drop their marker, and a sub-category splits off
+    // its Player/NPC audience so the path reads as two parts.
+    inline void CategoryLabel(std::string& out, std::string_view raw, std::string_view table)
+    {
+        out.clear();
+        if (raw.empty()) return;
+        std::string_view s = raw;
+        constexpr std::string_view prefixed = "ItemGroupInfo_";
+        constexpr std::string_view plain = "ItemGroup_";
+        if (s.substr(0, prefixed.size()) == prefixed) s.remove_prefix(prefixed.size());
+        else if (s.substr(0, plain.size()) == plain) s.remove_prefix(plain.size());
+
+        if (s.substr(0, 4) == "Tab_")
+        {
+            Humanize(out, s.substr(4));
+            return;
+        }
+        if (s.substr(0, 12) == "SubCategory_")
+        {
+            s.remove_prefix(12);
+            size_t cut = std::string_view::npos;
+            for (std::string_view marker : {"_Player_", "_NPC_"})
+            {
+                const size_t at = s.find(marker);
+                if (at != std::string_view::npos && (cut == std::string_view::npos || at < cut)) cut = at;
+            }
+            if (cut != std::string_view::npos)
+            {
+                std::string left, right;
+                Humanize(left, s.substr(0, cut));
+                Humanize(right, s.substr(cut + 1)); // keep the audience word on the right
+                out = std::move(left);
+                out += " - ";
+                out += right;
+                return;
+            }
+        }
+        // Table-specific human categories ("Ship stations", "Region type 3")
+        // are already plain text and pass through unchanged.
+        (void)table;
+        Humanize(out, raw);
+    }
+
+    // Row label: the human display spelling, never the "#key" prefix.
+    inline void RowLabel(std::string& out, const Catalog& catalog, const Record& record,
+                         std::string_view table)
+    {
+        (void)catalog;
+        Display(out, record, table);
+        if (out.empty() && !record.name.empty()) Humanize(out, record.name);
+    }
+
+    // Sprite name owned by the catalog, or nullptr. Prefers the record's own
+    // decoded icon, then its resolved StringInfo references by label rank.
+    inline const char* IconName(const Catalog& catalog, const Record& record)
+    {
+        if (!record.detail.icon.empty()) return record.detail.icon.c_str();
+        int best = 4;
+        const char* sprite = nullptr;
+        for (const auto& ref : record.detail.refs)
+        {
+            if (ref.table != "stringinfo" || !detail::Resolved(catalog, ref, "stringinfo")) continue;
+            int rank = 4;
+            if (ref.label == "Icon") rank = 0;
+            else if (ref.label == "Group icon") rank = 1;
+            else if (ref.label == "Map icon") rank = 2;
+            else if (ref.label.size() > 5 &&
+                     ref.label.compare(ref.label.size() - 5, 5, " icon") == 0)
+            {
+                const auto has = [&ref](std::string_view token) {
+                    return ref.label.find(token) != std::string::npos;
+                };
+                if (has("check") || has("Check") || has("highlight") || has("Highlight") ||
+                    has("background") || has("Background")) continue;
+                rank = 3;
+            }
+            else continue;
+            if (rank >= best) continue;
+            const auto& target = catalog.records[ref.target];
+            for (const auto& field : target.detail.fields)
+            {
+                if (field.label != "Buffer" || field.value.empty()) continue;
+                sprite = field.value.c_str();
+                best = rank;
+                break;
+            }
+        }
+        return sprite;
     }
 }

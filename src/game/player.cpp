@@ -110,6 +110,12 @@ namespace trinity::game
         std::atomic<uintptr_t> g_stamEntries[kMaxStatEntries]{};
         std::atomic<uintptr_t> g_spiritEntries[kMaxStatEntries]{};
         std::atomic<uintptr_t> g_mountStamEntries[kMaxMountStamEntries]{};
+        // DLC Ocean, Diving & Ship stat entries (PE 4014+/4090 StatusInfo verified).
+        std::atomic<uintptr_t> g_breathEntries[kMaxStatEntries]{};
+        std::atomic<uintptr_t> g_swimSpeedEntries[kMaxStatEntries]{};
+        std::atomic<uintptr_t> g_mountHpEntries[kMaxMounts]{};
+        std::atomic<uintptr_t> g_shipSinkEntries[kMaxMounts]{};
+        std::atomic<uintptr_t> g_shipSpeedEntries[kMaxMountStamEntries]{};
 
         // Combat/stat slots are packed, with the controlled body always in slot 0.
         std::atomic<uintptr_t> g_actors[kMaxPlayers]{};
@@ -191,6 +197,8 @@ namespace trinity::game
         ClientStatSource g_clientStatSources[8]{};
         ActorRegistryView g_clientStatRegistry{};
 
+        bool HasShipStats(const StatView& view);
+
         bool ClientStatSourceCurrent(const ActorRegistryView& registry, const ClientStatSource& source)
         {
             if (!RegistryActorCurrent(registry, source.binding)) return false;
@@ -200,7 +208,9 @@ namespace trinity::game
             if (source.mount && source.comp)
             {
                 bool owned = false;
-                if (!ReadNativeMountGear(source.comp, &owned) || !owned) return false;
+                if (!HasShipStats(ReadStatView(source.binding.owner)) &&
+                    (!ReadNativeMountGear(source.comp, &owned) || !owned))
+                    return false;
             }
             const uintptr_t owner = source.binding.owner;
             uintptr_t td = 0, possessor = 0, pawn = 0, pawnTd = 0;
@@ -253,6 +263,100 @@ namespace trinity::game
             return ClientStatEntry(entry, 0, isMount);
         }
 
+        std::atomic<uint64_t>  g_lastStatClock{ 0 };
+        std::atomic<ULONGLONG> g_lastSwimRateQueryMs{ 0 };
+        std::atomic<ULONGLONG> g_lastBreathDrainMs{ 0 };
+
+        bool ComputeStatFull(uintptr_t e, uint64_t* outFull, uint64_t* outBase = nullptr, uint64_t* outCur = nullptr)
+        {
+            uint64_t base = 0, norm = 0, cap = 0, cur = 0;
+            if (!Read64(e + kOff_StatEntry_Base, &base) ||
+                !Read64(e + kOff_StatEntry_Norm, &norm) ||
+                !Read64(e + kOff_StatEntry_Cap, &cap) ||
+                !Read64(e + kOff_StatEntry_Current, &cur))
+                return false;
+            if (base > 1000000000ULL || cap > 1000000000ULL) return false;
+
+            uint64_t full = 0;
+            if (core::GetGameVersion().revision >= 4014)
+            {
+                // PE 4014/4090 StatEvaluate (0x141A165AC) & StatCommit (0x14B36FA8C):
+                // upper clamp is base (+0x18) + overflow (+0x20); +0x30 is exhaustion recovery threshold.
+                const int64_t sNorm = static_cast<int64_t>(norm);
+                full = base + ((sNorm > 0 && sNorm <= 1000000000LL) ? static_cast<uint64_t>(sNorm) : 0ULL);
+                if (!full && cap > 0) full = cap;
+            }
+            else
+            {
+                full = (cap > base) ? cap : base;
+            }
+            if (!full && cur > 0 && cur < 1000000000ULL) full = cur;
+            if (!full) return false;
+            if (outFull) *outFull = full;
+            if (outBase) *outBase = base;
+            if (outCur)  *outCur  = cur;
+            return true;
+        }
+
+        uint64_t PinPositiveStat(uintptr_t e, uint64_t nowTime = 0)
+        {
+            uint64_t full = 0, base = 0, cur = 0;
+            if (!ComputeStatFull(e, &full, &base, &cur)) return 0;
+
+            const bool modern = core::GetGameVersion().revision >= 4014;
+            uint64_t rateU = 0, lastTs = 0;
+            uint8_t exhausted = 0;
+            if (modern)
+            {
+                Read64(e + kOff_StatEntry_Rate, &rateU);
+                Read64(e + kOff_StatEntry_LastTime, &lastTs);
+                Read8(e + kOff_StatEntry_Exhausted, &exhausted);
+            }
+            const int64_t rate = static_cast<int64_t>(rateU);
+            const uint64_t effectiveTime = nowTime ? nowTime : g_lastStatClock.load(std::memory_order_relaxed);
+            const bool advanceTs = modern && effectiveTime > lastTs;
+
+            if (cur != full || (modern && (rate < 0 || exhausted != 0 || advanceTs)))
+            {
+                Write64(e + kOff_StatEntry_Current, full);
+                Write64(e + kOff_StatEntry_Norm, full >= base ? full - base : 0ULL);
+                if (modern)
+                {
+                    if (advanceTs) Write64(e + kOff_StatEntry_LastTime, effectiveTime);
+                    Write16(e + kOff_StatEntry_Remainder, 0);
+                    if (exhausted != 0) Write8(e + kOff_StatEntry_Exhausted, 0);
+                }
+            }
+            return full;
+        }
+
+        void PinZeroStat(uintptr_t e, uint64_t nowTime = 0)
+        {
+            uint64_t cur = 0;
+            if (!Read64(e + kOff_StatEntry_Current, &cur)) return;
+            const bool modern = core::GetGameVersion().revision >= 4014;
+            uint64_t rateU = 0, lastTs = 0;
+            if (modern)
+            {
+                Read64(e + kOff_StatEntry_Rate, &rateU);
+                Read64(e + kOff_StatEntry_LastTime, &lastTs);
+            }
+            const int64_t rate = static_cast<int64_t>(rateU);
+            const uint64_t effectiveTime = nowTime ? nowTime : g_lastStatClock.load(std::memory_order_relaxed);
+            const bool advanceTs = modern && effectiveTime > lastTs;
+            if (cur != 0 || (modern && (rate > 0 || advanceTs)))
+            {
+                Write64(e + kOff_StatEntry_Current, 0);
+                Write64(e + kOff_StatEntry_Norm, 0);
+                if (modern)
+                {
+                    if (advanceTs) Write64(e + kOff_StatEntry_LastTime, effectiveTime);
+                    Write16(e + kOff_StatEntry_Remainder, 0);
+                    Write8(e + kOff_StatEntry_Exhausted, 0);
+                }
+            }
+        }
+
         void PinValidatedEntry(uintptr_t e)
         {
             // CRITICAL: NEVER pin elemental accumulation gauges (48 = Heat/Burn, 49 = Cold/Frost).
@@ -261,23 +365,226 @@ namespace trinity::game
             if (!StatEntryType(e, &t) || (!IsHealthType(t) && !IsStaminaType(t) && !IsSpiritType(t)))
                 return;
 
-            uint64_t base = 0, cap = 0, cur = 0;
+            uint64_t base = 0, norm = 0, cap = 0, cur = 0;
             if (!Read64(e + kOff_StatEntry_Base, &base) ||
+                !Read64(e + kOff_StatEntry_Norm, &norm) ||
                 !Read64(e + kOff_StatEntry_Cap, &cap) ||
                 !Read64(e + kOff_StatEntry_Current, &cur)) return;
             if (base > 1000000000ULL || cap > 1000000000ULL) return;
-            uint64_t full = (cap > base) ? cap : base;
+            const bool modern = core::GetGameVersion().revision >= 4014;
+            uint64_t full = 0;
+            if (modern)
+            {
+                const int64_t sNorm = static_cast<int64_t>(norm);
+                full = base + ((sNorm > 0 && sNorm <= 1000000000LL) ? static_cast<uint64_t>(sNorm) : 0ULL);
+                if (!full && cap > 0) full = cap;
+            }
+            else
+            {
+                full = (cap > base) ? cap : base;
+            }
             if (!full && cur > 0 && cur < 1000000000ULL) full = cur;
             if (!full) return;
-            if (cur == full) return;
+            uint8_t exhausted = 0;
+            if (modern) Read8(e + kOff_StatEntry_Exhausted, &exhausted);
+            if (cur == full && !exhausted) return;
             Write64(e + kOff_StatEntry_Current, full);
-            Write64(e + kOff_StatEntry_Norm,    full - base);
+            Write64(e + kOff_StatEntry_Norm, full >= base ? full - base : 0ULL);
+            if (modern)
+            {
+                Write16(e + kOff_StatEntry_Remainder, 0);
+                if (exhausted) Write8(e + kOff_StatEntry_Exhausted, 0);
+            }
         }
 
         void PinEntry(uintptr_t e)
         {
             if (e < kMinPointer || !TrackedStatEntry(e)) return;
             PinValidatedEntry(e);
+        }
+
+        // --- DLC Ocean, Diving & Ship stat helpers (PE 4014+/4090 verified) ---
+        // StatusInfo rows verified from base 0008 statusinfo.staticinfoheader/body:
+        //   row 16 (1000013) SwimSpeedRate       (rate stat)
+        //   row 27 (1000078) Breath              (draining pool identical to Stamina)
+        //   row 54 (1000090) MoveSpeedLevel_Ship (6-tier level stat)
+        //   row 55 (1000091) AccLevel_Ship       (6-tier level stat)
+        //   row 56 (1000092) RotationLevel_Ship  (6-tier level stat)
+        //   row 84 (1000040) Sink                (accumulation gauge like Temperature)
+        inline bool IsBreathType(int32_t t)
+        {
+            return core::GetGameVersion().revision >= 4014 && t == 27;
+        }
+        inline bool IsSwimSpeedType(int32_t t)
+        {
+            return core::GetGameVersion().revision >= 4014 && t == 16;
+        }
+        inline bool IsShipSpeedLevelType(int32_t t)
+        {
+            return core::GetGameVersion().revision >= 4014 && (t == 54 || t == 55 || t == 56);
+        }
+        inline bool IsShipSinkType(int32_t t)
+        {
+            return core::GetGameVersion().revision >= 4014 && t == 84;
+        }
+        inline bool IsShipStatType(int32_t t)
+        {
+            return IsShipSpeedLevelType(t) || IsShipSinkType(t);
+        }
+
+        bool HasShipStats(const StatView& view)
+        {
+            if (core::GetGameVersion().revision < 4014 || !view.count) return false;
+            for (uint32_t k = 0; k < view.count; ++k)
+            {
+                int32_t t = 0;
+                if (!StatEntryType(view.array + uintptr_t{k} * kSizeof_StatEntry, &t)) break;
+                if (IsShipStatType(t)) return true;
+            }
+            return false;
+        }
+
+        void PinBreathValidatedEntry(uintptr_t e)
+        {
+            int32_t t = 0;
+            if (!StatEntryType(e, &t) || !IsBreathType(t)) return;
+            PinPositiveStat(e);
+        }
+
+        void PinBreathEntry(uintptr_t e)
+        {
+            if (e < kMinPointer || !TrackedStatEntry(e)) return;
+            PinBreathValidatedEntry(e);
+        }
+
+        void CleanseSinkValidatedEntry(uintptr_t e)
+        {
+            int32_t t = 0;
+            if (!StatEntryType(e, &t) || !IsShipSinkType(t)) return;
+            PinZeroStat(e);
+        }
+
+        void CleanseSinkEntry(uintptr_t e)
+        {
+            if (e < kMinPointer || !TrackedStatEntry(e)) return;
+            CleanseSinkValidatedEntry(e);
+        }
+
+        struct ScaledStatSnapshot
+        {
+            uintptr_t entry = 0;
+            int32_t   type = -1;
+            bool      isLevelStat = false;
+            int64_t   origCur = 0;
+            int64_t   origBase = 0;
+            int64_t   origNorm = 0;
+            int64_t   origCap = 0;
+        };
+        SRWLOCK g_scaledStatLock = SRWLOCK_INIT;
+        ScaledStatSnapshot g_scaledStats[64]{};
+        bool g_swimSpeedApplied = false;
+        bool g_shipSpeedApplied = false;
+
+        void ApplyScaledStatValidated(uintptr_t e, int32_t expectedType, float mult, bool isLevelStat)
+        {
+            if (e < kMinPointer || mult <= 1.0f) return;
+            int32_t t = 0;
+            if (!StatEntryType(e, &t) || t != expectedType) return;
+            uint64_t curU = 0, baseU = 0, normU = 0, capU = 0;
+            if (!Read64(e + kOff_StatEntry_Current, &curU) ||
+                !Read64(e + kOff_StatEntry_Base, &baseU) ||
+                !Read64(e + kOff_StatEntry_Norm, &normU) ||
+                !Read64(e + kOff_StatEntry_Cap, &capU)) return;
+            const int64_t cur = static_cast<int64_t>(curU);
+            const int64_t base = static_cast<int64_t>(baseU);
+            const int64_t norm = static_cast<int64_t>(normU);
+            const int64_t cap = static_cast<int64_t>(capU);
+            if (base < 0 || base > 1000000000LL || cap < 0 || cap > 1000000000LL) return;
+
+            ScaledStatSnapshot snap{};
+            bool have = false;
+            AcquireSRWLockExclusive(&g_scaledStatLock);
+            int freeIdx = -1;
+            for (int i = 0; i < static_cast<int>(std::size(g_scaledStats)); ++i)
+            {
+                if (g_scaledStats[i].entry == e && g_scaledStats[i].type == expectedType)
+                {
+                    snap = g_scaledStats[i];
+                    have = true;
+                    break;
+                }
+                if (freeIdx < 0 && g_scaledStats[i].entry == 0)
+                    freeIdx = i;
+            }
+            if (!have)
+            {
+                snap = { e, expectedType, isLevelStat, cur, base, norm, cap };
+                if (freeIdx >= 0)
+                    g_scaledStats[freeIdx] = snap;
+            }
+            ReleaseSRWLockExclusive(&g_scaledStatLock);
+
+            int64_t target = snap.origCur;
+            if (isLevelStat)
+            {
+                // Ship speed/accel/turn level stats index a fixed-size table in
+                // StatusInfo; NEVER exceed origCap when positive.
+                if (snap.origCap > 0)
+                {
+                    const double frac = std::clamp(static_cast<double>(mult - 1.0f) / 4.0, 0.0, 1.0);
+                    const int64_t span = (snap.origCap > snap.origCur) ? (snap.origCap - snap.origCur) : 0;
+                    target = snap.origCur + static_cast<int64_t>(static_cast<double>(span) * frac + 0.5);
+                    if (target > snap.origCap) target = snap.origCap;
+                }
+                else if (snap.origBase > 0)
+                {
+                    target = static_cast<int64_t>(static_cast<double>(snap.origBase) * static_cast<double>(mult));
+                }
+                else if (snap.origCur > 0)
+                {
+                    target = static_cast<int64_t>(static_cast<double>(snap.origCur) * static_cast<double>(mult));
+                }
+            }
+            else
+            {
+                // Rate stat (SwimSpeedRate): scale multiplicative base/current,
+                // or apply Pearl Abyss 1,000,000 = +100% additive rate when base==0.
+                if (snap.origBase > 0)
+                    target = static_cast<int64_t>(static_cast<double>(snap.origBase) * static_cast<double>(mult));
+                else if (snap.origCur > 0)
+                    target = static_cast<int64_t>(static_cast<double>(snap.origCur) * static_cast<double>(mult));
+                else
+                    target = static_cast<int64_t>(static_cast<double>(mult - 1.0f) * 1000000.0);
+                if (target > 100000000LL) target = 100000000LL;
+                if (snap.origCap > 0 && target > cap)
+                    Write64(e + kOff_StatEntry_Cap, static_cast<uint64_t>(target));
+            }
+            if (cur != target)
+            {
+                Write64(e + kOff_StatEntry_Current, static_cast<uint64_t>(target));
+                Write64(e + kOff_StatEntry_Norm, static_cast<uint64_t>(target - snap.origBase));
+            }
+        }
+
+        void RestoreScaledStats(bool restoreSwim, bool restoreShip)
+        {
+            if (!restoreSwim && !restoreShip) return;
+            AcquireSRWLockExclusive(&g_scaledStatLock);
+            for (auto& s : g_scaledStats)
+            {
+                if (!s.entry) continue;
+                const bool match = (restoreSwim && !s.isLevelStat) || (restoreShip && s.isLevelStat);
+                if (!match) continue;
+                int32_t t = 0;
+                if (TrackedStatEntry(s.entry) && StatEntryType(s.entry, &t) && t == s.type)
+                {
+                    Write64(s.entry + kOff_StatEntry_Cap, static_cast<uint64_t>(s.origCap));
+                    Write64(s.entry + kOff_StatEntry_Current, static_cast<uint64_t>(s.origCur));
+                    Write64(s.entry + kOff_StatEntry_Norm, static_cast<uint64_t>(s.origNorm));
+                }
+                s = {};
+            }
+            ReleaseSRWLockExclusive(&g_scaledStatLock);
         }
 
         bool PossessorRoundTrip(uintptr_t owner);
@@ -323,7 +630,8 @@ namespace trinity::game
                         const int id = source.mount ? -1 : Inventory::IdentifyCharacterFromComp(comp);
                         if (source.mount)
                         {
-                            if (!ReadNativeMountGear(comp, &ownedMountGear) || !ownedMountGear) continue;
+                            const bool isShip = HasShipStats(ReadStatView(source.binding.owner));
+                            if (!isShip && (!ReadNativeMountGear(comp, &ownedMountGear) || !ownedMountGear)) continue;
                         }
                         else if (id < 0 && !PossessorRoundTrip(source.binding.owner)) continue;
                         bool duplicate = false;
@@ -348,7 +656,8 @@ namespace trinity::game
             g_clientStatRegistry = registry;
             ReleaseSRWLockExclusive(&g_clientStatLock);
             const auto& st = State::Get();
-            if (!st.godMode && !st.infStamina && !st.infSpirit && !st.infMountStamina) return;
+            if (!st.godMode && !st.infStamina && !st.infSpirit && !st.infMountStamina &&
+                !st.infBreath && !st.shipGodMode && !st.swimSpeed && !st.shipSpeed) return;
             for (const auto& source : next)
             {
                 if (!ClientStatSourceCurrent(registry, source)) continue;
@@ -361,11 +670,37 @@ namespace trinity::game
                     const bool stamina = source.mount
                         ? ((st.infMountStamina || st.infStamina) && IsMountStaminaType(type))
                         : (st.infStamina && IsPlayerStaminaType(type));
-                    if ((st.godMode && IsHealthType(type)) || stamina || (st.infSpirit && IsSpiritType(type)))
+                    if ((st.godMode && IsHealthType(type)) ||
+                        (source.mount && st.shipGodMode && IsHealthType(type)) ||
+                        stamina || (st.infSpirit && IsSpiritType(type)))
                     {
                         if (!registry.Same(ReadActorRegistry(Dye::ClientRegistryGlobal())) ||
                             !ClientStatSourceCurrent(registry, source) || !view.Same(ReadStatView(source.binding.owner))) break;
                         PinValidatedEntry(entry);
+                    }
+                    else if (!source.mount && st.infBreath && IsBreathType(type))
+                    {
+                        if (!registry.Same(ReadActorRegistry(Dye::ClientRegistryGlobal())) ||
+                            !ClientStatSourceCurrent(registry, source) || !view.Same(ReadStatView(source.binding.owner))) break;
+                        PinBreathValidatedEntry(entry);
+                    }
+                    else if (source.mount && st.shipGodMode && IsShipSinkType(type))
+                    {
+                        if (!registry.Same(ReadActorRegistry(Dye::ClientRegistryGlobal())) ||
+                            !ClientStatSourceCurrent(registry, source) || !view.Same(ReadStatView(source.binding.owner))) break;
+                        CleanseSinkValidatedEntry(entry);
+                    }
+                    else if (!source.mount && st.swimSpeed && st.swimSpeedMult > 1.0f && IsSwimSpeedType(type))
+                    {
+                        if (!registry.Same(ReadActorRegistry(Dye::ClientRegistryGlobal())) ||
+                            !ClientStatSourceCurrent(registry, source) || !view.Same(ReadStatView(source.binding.owner))) break;
+                        ApplyScaledStatValidated(entry, type, st.swimSpeedMult, false);
+                    }
+                    else if (source.mount && st.shipSpeed && st.shipSpeedMult > 1.0f && IsShipSpeedLevelType(type))
+                    {
+                        if (!registry.Same(ReadActorRegistry(Dye::ClientRegistryGlobal())) ||
+                            !ClientStatSourceCurrent(registry, source) || !view.Same(ReadStatView(source.binding.owner))) break;
+                        ApplyScaledStatValidated(entry, type, st.shipSpeedMult, true);
                     }
                 }
             }
@@ -510,6 +845,8 @@ namespace trinity::game
                 g_mountActors[i].store(0, std::memory_order_release);
                 g_mountTargetOwners[i].store(0, std::memory_order_release);
                 g_mountOwners[i].store(0, std::memory_order_release);
+                g_mountHpEntries[i].store(0, std::memory_order_release);
+                g_shipSinkEntries[i].store(0, std::memory_order_release);
             }
             if (g_mountDescLockInit)
             {
@@ -522,17 +859,22 @@ namespace trinity::game
             {
                 g_stamEntries[i].store(0, std::memory_order_release);
                 g_spiritEntries[i].store(0, std::memory_order_release);
+                g_breathEntries[i].store(0, std::memory_order_release);
+                g_swimSpeedEntries[i].store(0, std::memory_order_release);
             }
             for (int i = 0; i < kMaxMountStamEntries; ++i)
             {
                 g_mountStamEntries[i].store(0, std::memory_order_release);
+                g_shipSpeedEntries[i].store(0, std::memory_order_release);
             }
         }
 
         bool AnyStatFeatureActive(const State& st)
         {
             if (Teleport::IsProtected() || Teleport::GetFlightEngaged()) return true;
+            if (g_swimSpeedApplied || g_shipSpeedApplied) return true;
             return st.godMode || st.infStamina || st.infMountStamina || st.infSpirit ||
+                   st.infBreath || st.swimSpeed || st.shipGodMode || st.shipSpeed ||
                    st.oneHitKill || st.noFallDamage || st.easyParry || st.easyEvade ||
                    st.dmgInMult != 1.0f || st.dmgOutMult != 1.0f;
         }
@@ -739,6 +1081,7 @@ namespace trinity::game
                 return;
             }
             int nPlayers = 1, nStam = 0, nMountStam = 0, nSpir = 0, nMounts = 0;
+            int nBreath = 0, nSwim = 0, nShipSpeed = 0;
             bool slotAssigned[kMaxPartyPlayers] = { false, false, false };
             uintptr_t characterActors[kMaxPartyPlayers] = {};
             uintptr_t characterOwners[kMaxPartyPlayers] = {};
@@ -780,6 +1123,16 @@ namespace trinity::game
                 {
                     if (nSpir < kMaxStatEntries)
                         g_spiritEntries[nSpir++].store(e, std::memory_order_release);
+                }
+                else if (IsBreathType(stt))
+                {
+                    if (nBreath < kMaxStatEntries)
+                        g_breathEntries[nBreath++].store(e, std::memory_order_release);
+                }
+                else if (IsSwimSpeedType(stt))
+                {
+                    if (nSwim < kMaxStatEntries)
+                        g_swimSpeedEntries[nSwim++].store(e, std::memory_order_release);
                 }
                 else if (stt == StatType_HeatBurn || stt == StatType_ColdFrost || stt == 48 || stt == 49)
                 {
@@ -876,6 +1229,16 @@ namespace trinity::game
                             {
                                 if (nSpir < kMaxStatEntries)
                                     g_spiritEntries[nSpir++].store(e, std::memory_order_release);
+                            }
+                            else if (IsBreathType(stt))
+                            {
+                                if (nBreath < kMaxStatEntries)
+                                    g_breathEntries[nBreath++].store(e, std::memory_order_release);
+                            }
+                            else if (IsSwimSpeedType(stt))
+                            {
+                                if (nSwim < kMaxStatEntries)
+                                    g_swimSpeedEntries[nSwim++].store(e, std::memory_order_release);
                             }
                             else if (stt == StatType_HeatBurn || stt == StatType_ColdFrost || stt == 48 || stt == 49)
                             {
@@ -1020,8 +1383,9 @@ namespace trinity::game
                 }
                 const uintptr_t effActor = mountAct ? mountAct : directMountAct;
 
-                // Check Mount Sprint Stamina (StatType_MountSprint = 19)
+                // Check Mount Sprint Stamina (StatType_MountSprint = 19) & DLC Ship Stats (54..56, 84)
                 bool hasMountSprint = false;
+                bool hasShipStats = false;
                 if (hasVitals)
                 {
                     const auto mountView = ReadStatView(owner);
@@ -1031,10 +1395,9 @@ namespace trinity::game
                         int32_t stt = 0;
                         if (!StatEntryType(e, &stt) || !PlausibleStatType(stt)) break;
                         if (stt == StatType_MountSprint || stt == 19)
-                        {
                             hasMountSprint = true;
-                            break;
-                        }
+                        else if (IsShipStatType(stt))
+                            hasShipStats = true;
                     }
                 }
 
@@ -1050,8 +1413,8 @@ namespace trinity::game
                 const bool isPlayerOwnedMount = sharesPartyPoss || isRidden || hasOwnedItems;
 
                 // STRICT FILTER: eliminate ambient birds/pigeons, dogs, cats, squirrels, etc.
-                // NEVER eliminate player-owned mount or mount with horse gear!
-                if (!isRidden && !hasMountSprint && !hasHorseGear && !isPlayerOwnedMount)
+                // NEVER eliminate player-owned mount, mount with horse gear, or ship/vehicle!
+                if (!isRidden && !hasMountSprint && !hasHorseGear && !isPlayerOwnedMount && !hasShipStats)
                     continue;
 
                 // Calculate distance to player (protected against NaN / Inf to prevent CRT sort failure)
@@ -1146,6 +1509,8 @@ namespace trinity::game
                         snprintf(desc.label, sizeof(desc.label), "Horse %d", nMounts + 1);
                 }
 
+                uintptr_t mountHpEntry = 0;
+                uintptr_t shipSinkEntry = 0;
                 if (cand.statArray >= kMinPointer)
                 {
                     const auto mountView = ReadStatView(cand.owner);
@@ -1155,9 +1520,21 @@ namespace trinity::game
                         int32_t stt = 0;
                         if (!StatEntryType(e, &stt)) break;
                         if (!PlausibleStatType(stt)) break;
-                        if ((IsMountStaminaType(stt) || IsSpiritType(stt)) && nMountStam < kMaxMountStamEntries)
+                        if (IsHealthType(stt) && !mountHpEntry)
+                        {
+                            mountHpEntry = e;
+                        }
+                        else if ((IsMountStaminaType(stt) || IsSpiritType(stt)) && nMountStam < kMaxMountStamEntries)
                         {
                             g_mountStamEntries[nMountStam++].store(e, std::memory_order_release);
+                        }
+                        else if (IsShipSinkType(stt) && !shipSinkEntry)
+                        {
+                            shipSinkEntry = e;
+                        }
+                        else if (IsShipSpeedLevelType(stt) && nShipSpeed < kMaxMountStamEntries)
+                        {
+                            g_shipSpeedEntries[nShipSpeed++].store(e, std::memory_order_release);
                         }
                         else if (stt == StatType_HeatBurn || stt == StatType_ColdFrost || stt == 48 || stt == 49)
                         {
@@ -1170,6 +1547,8 @@ namespace trinity::game
                         }
                     }
                 }
+                g_mountHpEntries[nMounts].store(mountHpEntry, std::memory_order_release);
+                g_shipSinkEntries[nMounts].store(shipSinkEntry, std::memory_order_release);
 
                 ++nMounts;
             }
@@ -1179,6 +1558,8 @@ namespace trinity::game
                 g_mountActors[i].store(0, std::memory_order_release);
                 g_mountTargetOwners[i].store(0, std::memory_order_release);
                 g_mountOwners[i].store(0, std::memory_order_release);
+                g_mountHpEntries[i].store(0, std::memory_order_release);
+                g_shipSinkEntries[i].store(0, std::memory_order_release);
                 g_mountDescriptors[i] = Player::MountDescriptor{};
             }
 
@@ -1203,8 +1584,14 @@ namespace trinity::game
                 g_stamEntries[i].store(0, std::memory_order_release);
             for (int i = nSpir; i < kMaxStatEntries; ++i)
                 g_spiritEntries[i].store(0, std::memory_order_release);
+            for (int i = nBreath; i < kMaxStatEntries; ++i)
+                g_breathEntries[i].store(0, std::memory_order_release);
+            for (int i = nSwim; i < kMaxStatEntries; ++i)
+                g_swimSpeedEntries[i].store(0, std::memory_order_release);
             for (int i = nMountStam; i < kMaxMountStamEntries; ++i)
                 g_mountStamEntries[i].store(0, std::memory_order_release);
+            for (int i = nShipSpeed; i < kMaxMountStamEntries; ++i)
+                g_shipSpeedEntries[i].store(0, std::memory_order_release);
 
             // Immediately apply stat pins when enabled
             if (st.godMode)
@@ -1237,6 +1624,24 @@ namespace trinity::game
                 {
                     const uintptr_t e = g_spiritEntries[i].load(std::memory_order_relaxed);
                     if (e >= kMinPointer) PinEntry(e);
+                }
+            }
+            if (st.infBreath)
+            {
+                for (int i = 0; i < nBreath; ++i)
+                {
+                    const uintptr_t e = g_breathEntries[i].load(std::memory_order_relaxed);
+                    if (e >= kMinPointer) PinBreathEntry(e);
+                }
+            }
+            if (st.shipGodMode)
+            {
+                for (int i = 0; i < nMounts; ++i)
+                {
+                    const uintptr_t hpE = g_mountHpEntries[i].load(std::memory_order_relaxed);
+                    if (hpE >= kMinPointer) PinEntry(hpE);
+                    const uintptr_t sinkE = g_shipSinkEntries[i].load(std::memory_order_relaxed);
+                    if (sinkE >= kMinPointer) CleanseSinkEntry(sinkE);
                 }
             }
         }
@@ -1381,6 +1786,152 @@ namespace trinity::game
         StatCommit_t oStatCommit = nullptr;
         void*        g_commitTarget = nullptr;
 
+        // --- Hook 1b: StatEvaluate (PE 4014+/4090 continuous pool evaluator) -
+        using StatEvaluate_t = int64_t*(__fastcall*)(void* entry, int64_t* outVal, uint64_t nowTime, int16_t* outRem);
+        StatEvaluate_t oStatEvaluate = nullptr;
+        void*          g_statEvalTarget = nullptr;
+
+        // --- Hook 1c: StatGetValue (PE 4014+/4090 rate-stat reader) --------
+        using StatGetValue_t = int64_t*(__fastcall*)(void* statRoot, int64_t* outVal, uint16_t statusRow, uint64_t nowTime);
+        StatGetValue_t oStatGetValue = nullptr;
+        void*          g_statGetValueTarget = nullptr;
+
+        bool IsTrackedPlayerStatRoot(uintptr_t root)
+        {
+            if (root < kMinPointer) return false;
+            for (int i = 0; i < kMaxPlayers; ++i)
+            {
+                if (g_targetOwners[i].load(std::memory_order_acquire) == root)
+                    return true;
+            }
+            bool isMount = false;
+            if (ClientStatEntry(0, root, &isMount))
+                return !isMount;
+
+            // Fast O(1) live fallback on either realm: root -> engine (*root) -> owner (*(engine+8)) -> possessor round-trip.
+            uintptr_t engine = 0, owner = 0;
+            if (ReadPtr(root, &engine) && engine >= kMinPointer &&
+                ReadPtr(engine + 8, &owner) && owner >= kMinPointer &&
+                PossessorRoundTrip(owner))
+                return true;
+            return false;
+        }
+
+        int64_t* __fastcall hkStatEvaluate(void* entry, int64_t* outVal, uint64_t nowTime, int16_t* outRem)
+        {
+            if (nowTime > 0)
+                g_lastStatClock.store(nowTime, std::memory_order_relaxed);
+            if (!entry || !outVal || !oStatEvaluate)
+                return oStatEvaluate ? oStatEvaluate(entry, outVal, nowTime, outRem) : outVal;
+
+            const State& st = State::Get();
+            const bool flightStam = st.freeFlight && Teleport::GetFlightEngaged();
+            if (!st.godMode && !st.infStamina && !st.infMountStamina && !st.infSpirit &&
+                !st.infBreath && !st.shipGodMode && !st.swimSpeed && !flightStam)
+                return oStatEvaluate(entry, outVal, nowTime, outRem);
+
+            const uintptr_t e = reinterpret_cast<uintptr_t>(entry);
+            int32_t type = -1;
+            if (!StatEntryType(e, &type))
+                return oStatEvaluate(entry, outVal, nowTime, outRem);
+
+            const bool candHp     = IsHealthType(type) && (st.godMode || st.shipGodMode);
+            const bool candStam   = IsStaminaType(type) && (st.infStamina || st.infMountStamina || flightStam);
+            const bool candSpirit = IsSpiritType(type) && st.infSpirit;
+            const bool candBreath = IsBreathType(type) && (st.infBreath || st.swimSpeed);
+            const bool candSink   = IsShipSinkType(type) && st.shipGodMode;
+            const bool candElem   = (type == StatType_HeatBurn || type == StatType_ColdFrost || type == 48 || type == 49) && st.godMode;
+            if (!candHp && !candStam && !candSpirit && !candBreath && !candSink && !candElem)
+                return oStatEvaluate(entry, outVal, nowTime, outRem);
+
+            bool isMount = false;
+            if (!TrackedStatEntry(e, &isMount))
+                return oStatEvaluate(entry, outVal, nowTime, outRem);
+
+            if (candBreath && !isMount)
+            {
+                uint64_t rateU = 0;
+                if (Read64(e + kOff_StatEntry_Rate, &rateU) && static_cast<int64_t>(rateU) < 0)
+                    g_lastBreathDrainMs.store(GetTickCount64(), std::memory_order_release);
+                if (st.infBreath)
+                {
+                    const uint64_t full = PinPositiveStat(e, nowTime);
+                    int64_t* res = oStatEvaluate(entry, outVal, nowTime, outRem);
+                    if (full > 0 && res)
+                    {
+                        *res = static_cast<int64_t>(full);
+                        if (outRem) *outRem = 0;
+                    }
+                    return res;
+                }
+                return oStatEvaluate(entry, outVal, nowTime, outRem);
+            }
+
+            const bool lockPositive =
+                (candHp && ((!isMount && st.godMode) || (isMount && (st.godMode || st.shipGodMode)))) ||
+                (candStam && (!isMount ? (st.infStamina || flightStam) : (st.infMountStamina || st.infStamina))) ||
+                (candSpirit && st.infSpirit);
+            if (lockPositive)
+            {
+                const uint64_t full = PinPositiveStat(e, nowTime);
+                int64_t* res = oStatEvaluate(entry, outVal, nowTime, outRem);
+                if (full > 0 && res)
+                {
+                    *res = static_cast<int64_t>(full);
+                    if (outRem) *outRem = 0;
+                }
+                return res;
+            }
+
+            if ((candSink && isMount && st.shipGodMode) || (candElem && st.godMode))
+            {
+                PinZeroStat(e, nowTime);
+                int64_t* res = oStatEvaluate(entry, outVal, nowTime, outRem);
+                if (res)
+                {
+                    *res = 0;
+                    if (outRem) *outRem = 0;
+                }
+                return res;
+            }
+
+            return oStatEvaluate(entry, outVal, nowTime, outRem);
+        }
+
+        int64_t* __fastcall hkStatGetValue(void* statRoot, int64_t* outVal, uint16_t statusRow, uint64_t nowTime)
+        {
+            if (nowTime > 0)
+                g_lastStatClock.store(nowTime, std::memory_order_relaxed);
+            int64_t* res = oStatGetValue ? oStatGetValue(statRoot, outVal, statusRow, nowTime) : outVal;
+            if (!res || !statRoot || !IsSwimSpeedType(statusRow))
+                return res;
+
+            if (IsTrackedPlayerStatRoot(reinterpret_cast<uintptr_t>(statRoot)))
+            {
+                g_lastSwimRateQueryMs.store(GetTickCount64(), std::memory_order_release);
+                const State& st = State::Get();
+                if (st.swimSpeed && st.swimSpeedMult > 1.0f)
+                {
+                    const int64_t raw = *res;
+                    // Verified @ 0x1421a4383..0x1421a43b6: SwimSpeedRate 1.0x == 1,000,000,000 (div 1000 then div 1e6).
+                    const double base = (raw >= 100000000LL && raw <= 10000000000LL)
+                        ? static_cast<double>(raw) : 1000000000.0;
+                    int64_t scaled = static_cast<int64_t>(base * static_cast<double>(st.swimSpeedMult));
+                    if (scaled < 1000000000LL) scaled = 1000000000LL;
+                    if (scaled > 6000000000LL) scaled = 6000000000LL;
+                    *res = scaled;
+                    static bool s_swimLogged = false;
+                    if (!s_swimLogged)
+                    {
+                        s_swimLogged = true;
+                        LOG_OK("player: Super Swim Speed active (SwimSpeedRate row 16: %lld -> %lld, %.2fx).",
+                               static_cast<long long>(raw), static_cast<long long>(scaled), st.swimSpeedMult);
+                    }
+                }
+            }
+            return res;
+        }
+
         int64_t __fastcall hkStatCommit(void* entry, int64_t time, int64_t target, uint16_t flag)
         {
             if (!entry) return 0;
@@ -1448,11 +1999,22 @@ namespace trinity::game
             int64_t fullTarget = target;
             if (shouldLock)
             {
-                uint64_t base = 0, cap = 0, cur = 0;
-                if (!Read64(e + kOff_StatEntry_Base, &base) || !Read64(e + kOff_StatEntry_Cap, &cap) ||
-                    !Read64(e + kOff_StatEntry_Current, &cur) || base > 1000000000ULL || cap > 1000000000ULL)
+                uint64_t base = 0, norm = 0, cap = 0, cur = 0;
+                if (!Read64(e + kOff_StatEntry_Base, &base) || !Read64(e + kOff_StatEntry_Norm, &norm) ||
+                    !Read64(e + kOff_StatEntry_Cap, &cap) || !Read64(e + kOff_StatEntry_Current, &cur) ||
+                    base > 1000000000ULL || cap > 1000000000ULL)
                     return oStatCommit ? oStatCommit(entry, time, target, flag) : 0;
-                uint64_t full = (cap > base) ? cap : base;
+                uint64_t full = 0;
+                if (core::GetGameVersion().revision >= 4014)
+                {
+                    const int64_t sNorm = static_cast<int64_t>(norm);
+                    full = base + ((sNorm > 0 && sNorm <= 1000000000LL) ? static_cast<uint64_t>(sNorm) : 0ULL);
+                    if (!full && cap > 0) full = cap;
+                }
+                else
+                {
+                    full = (cap > base) ? cap : base;
+                }
                 if (!full && cur > 0 && cur < 1000000000ULL) full = cur;
                 if (full > 0)
                 {
@@ -1467,6 +2029,55 @@ namespace trinity::game
                 PinEntry(e);
 
             return shouldLock ? fullTarget : result;
+        }
+
+        // Runtime StatCommit wrapper: tracks engine clock and extends commit locking to
+        // Breath (27), Ship God Mode (mount Hp + Sink 84), and Free Flight Stamina while
+        // keeping hkStatCommit self-contained for unit tests.
+        int64_t __fastcall hkStatCommitExtended(void* entry, int64_t time, int64_t target, uint16_t flag)
+        {
+            if (time > 0)
+                g_lastStatClock.store(static_cast<uint64_t>(time), std::memory_order_relaxed);
+            if (!entry) return 0;
+
+            const State& st = State::Get();
+            const bool flightStam = st.freeFlight && Teleport::GetFlightEngaged();
+            if (st.infBreath || st.shipGodMode || flightStam)
+            {
+                const uintptr_t e = reinterpret_cast<uintptr_t>(entry);
+                int32_t currentType = -1;
+                if (StatEntryType(e, &currentType))
+                {
+                    bool mountEntry = false;
+                    const bool wantBreath = st.infBreath && IsBreathType(currentType);
+                    const bool wantShipSink = st.shipGodMode && IsShipSinkType(currentType);
+                    const bool wantShipHp = st.shipGodMode && IsHealthType(currentType);
+                    const bool wantFlightStam = flightStam && IsPlayerStaminaType(currentType);
+                    if ((wantBreath || wantShipSink || wantShipHp || wantFlightStam) &&
+                        TrackedStatEntry(e, &mountEntry))
+                    {
+                        const uint64_t ts = time > 0 ? static_cast<uint64_t>(time) : 0ULL;
+                        if (wantShipSink && mountEntry)
+                        {
+                            const int64_t res = oStatCommit ? oStatCommit(entry, time, 0, flag) : 0;
+                            PinZeroStat(e, ts);
+                            return res;
+                        }
+                        if ((wantBreath && !mountEntry) || (wantShipHp && mountEntry) || (wantFlightStam && !mountEntry))
+                        {
+                            uint64_t full = 0;
+                            if (ComputeStatFull(e, &full))
+                            {
+                                const int64_t fullTarget = static_cast<int64_t>(full);
+                                if (oStatCommit) oStatCommit(entry, time, fullTarget, flag);
+                                PinPositiveStat(e, ts);
+                                return fullTarget;
+                            }
+                        }
+                    }
+                }
+            }
+            return hkStatCommit(entry, time, target, flag);
         }
 
         bool IsMountEntity(uintptr_t target)
@@ -1967,7 +2578,7 @@ namespace trinity::game
 
                 if (isHealth)
                 {
-                    if (st.godMode)
+                    if (st.godMode || (isMountTarget && st.shipGodMode))
                     {
                         delta = 0;
                     }
@@ -2008,6 +2619,16 @@ namespace trinity::game
                 else if (isPlayerTarget && IsSpiritType(statusId))
                 {
                     if (st.infSpirit)
+                        delta = 0;
+                }
+                else if (isPlayerTarget && IsBreathType(statusId))
+                {
+                    if (st.infBreath)
+                        delta = 0;
+                }
+                else if (isMountTarget && IsShipSinkType(statusId))
+                {
+                    if (st.shipGodMode)
                         delta = 0;
                 }
             }
@@ -2077,10 +2698,10 @@ namespace trinity::game
             LOG_OK("player: stat-commit hook bypassed for SuperGlide compatibility (God Mode & Stamina managed by damage-apply hook & stat pins).");
         }
         else if (!mem::InstallHook("player: stat-commit", kSig_StatCommit, nullptr,
-                                   &hkStatCommit, &oStatCommit, &g_commitTarget))
+                                   &hkStatCommitExtended, &oStatCommit, &g_commitTarget))
         {
             if (!mem::InstallHook("player: stat-commit (legacy)", kSig_StatCommit_Legacy, nullptr,
-                                  &hkStatCommit, &oStatCommit, &g_commitTarget))
+                                  &hkStatCommitExtended, &oStatCommit, &g_commitTarget))
             {
                 LOG("player: stat-commit bypassed (God Mode, Stamina, Spirit & Thermal actively managed by damage-apply hook and per-tick stat pins).");
             }
@@ -2121,6 +2742,26 @@ namespace trinity::game
             LOG_WARN("player: just-window-eval NOT FOUND - easy parry/evade falls back to damage nullification only.");
         else
             LOG_OK("player: just-window-eval hook installed @ %p (easy parry/evade live)", g_justEvalTarget);
+
+        // TU 2.07+ (PE 4014/4090) continuous pool evaluator & rate-stat reader:
+        // intercepts swimming Stamina (25), diving Breath (27), Ship Sink (84),
+        // and SwimSpeedRate (16) cleanly without touching StatCommit.
+        if (core::GetGameVersion().revision >= 4014)
+        {
+            if (mem::CountMatches(kSig_StatEvaluate_TU207, 2) == 1 &&
+                mem::InstallHook("player: stat-evaluate", kSig_StatEvaluate_TU207, nullptr,
+                                 &hkStatEvaluate, &oStatEvaluate, &g_statEvalTarget))
+                LOG_OK("player: stat-evaluate hook installed @ %p (breath/swim-stamina live).", g_statEvalTarget);
+            else
+                LOG_WARN("player: stat-evaluate signature not uniquely resolved.");
+
+            if (mem::CountMatches(kSig_StatGetValue_TU207, 2) == 1 &&
+                mem::InstallHook("player: stat-get-value", kSig_StatGetValue_TU207, nullptr,
+                                 &hkStatGetValue, &oStatGetValue, &g_statGetValueTarget))
+                LOG_OK("player: stat-get-value hook installed @ %p (swim-speed live).", g_statGetValueTarget);
+            else
+                LOG_WARN("player: stat-get-value signature not uniquely resolved.");
+        }
 
         return true;
     }
@@ -2275,15 +2916,66 @@ namespace trinity::game
                 PinEntry(g_spiritEntries[i].load(std::memory_order_relaxed));
             }
         }
+        if (st.infBreath)
+        {
+            for (int i = 0; i < kMaxStatEntries; ++i)
+            {
+                PinBreathEntry(g_breathEntries[i].load(std::memory_order_relaxed));
+            }
+        }
+        if (st.shipGodMode)
+        {
+            for (int i = 0; i < kMaxMounts; ++i)
+            {
+                PinEntry(g_mountHpEntries[i].load(std::memory_order_relaxed));
+                CleanseSinkEntry(g_shipSinkEntries[i].load(std::memory_order_relaxed));
+            }
+        }
+        if (st.swimSpeed && st.swimSpeedMult > 1.0f)
+        {
+            for (int i = 0; i < kMaxStatEntries; ++i)
+            {
+                const uintptr_t e = g_swimSpeedEntries[i].load(std::memory_order_relaxed);
+                if (e >= kMinPointer && TrackedStatEntry(e))
+                    ApplyScaledStatValidated(e, 16, st.swimSpeedMult, false);
+            }
+            g_swimSpeedApplied = true;
+        }
+        else if (g_swimSpeedApplied)
+        {
+            RestoreScaledStats(true, false);
+            g_swimSpeedApplied = false;
+        }
+        if (st.shipSpeed && st.shipSpeedMult > 1.0f)
+        {
+            for (int i = 0; i < kMaxMountStamEntries; ++i)
+            {
+                const uintptr_t e = g_shipSpeedEntries[i].load(std::memory_order_relaxed);
+                int32_t t = 0;
+                if (e >= kMinPointer && TrackedStatEntry(e) && StatEntryType(e, &t) && IsShipSpeedLevelType(t))
+                    ApplyScaledStatValidated(e, t, st.shipSpeedMult, true);
+            }
+            g_shipSpeedApplied = true;
+        }
+        else if (g_shipSpeedApplied)
+        {
+            RestoreScaledStats(false, true);
+            g_shipSpeedApplied = false;
+        }
     }
 
     void Player::Remove()
     {
+        RestoreScaledStats(true, true);
+        g_swimSpeedApplied = false;
+        g_shipSpeedApplied = false;
         AcquireSRWLockExclusive(&g_clientStatLock);
         for (auto& source : g_clientStatSources) source = {};
         g_clientStatRegistry = {};
         ReleaseSRWLockExclusive(&g_clientStatLock);
         mem::RemoveHook(&g_commitTarget);
+        mem::RemoveHook(&g_statEvalTarget);
+        mem::RemoveHook(&g_statGetValueTarget);
         mem::RemoveHook(&g_damageHookTarget);
         mem::RemoveHook(&g_damageEventTarget);
         g_damageEventHpReturn = 0;
@@ -2800,5 +3492,35 @@ namespace trinity::game
         if (g_mountDescLockInit)
             LeaveCriticalSection(&g_mountDescLock);
         return out->actor >= kMinPointer;
+    }
+
+    bool Player::IsTrackedVehicle(uintptr_t actorOrOwner)
+    {
+        if (actorOrOwner < kMinPointer) return false;
+        const int count = g_mountCount.load(std::memory_order_acquire);
+        for (int i = 0; i < count && i < kMaxMounts; ++i)
+        {
+            if (g_mountOwners[i].load(std::memory_order_relaxed) == actorOrOwner ||
+                g_mountActors[i].load(std::memory_order_relaxed) == actorOrOwner ||
+                g_mountTargetOwners[i].load(std::memory_order_relaxed) == actorOrOwner)
+                return true;
+        }
+        return false;
+    }
+
+    bool Player::WasSwimRateQueriedRecently()
+    {
+        const ULONGLONG last = g_lastSwimRateQueryMs.load(std::memory_order_acquire);
+        return last != 0 && (GetTickCount64() - last) <= 350;
+    }
+
+    bool Player::IsSwimmingActive()
+    {
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG lastSwim = g_lastSwimRateQueryMs.load(std::memory_order_acquire);
+        if (lastSwim != 0 && (now - lastSwim) <= 350) return true;
+        const ULONGLONG lastBreath = g_lastBreathDrainMs.load(std::memory_order_acquire);
+        if (lastBreath != 0 && (now - lastBreath) <= 350) return true;
+        return false;
     }
 }

@@ -1,4 +1,5 @@
 #include "dlc_items.h"
+#include "dlc_browse.h"
 #include "item_names.h"
 
 #include <Windows.h>
@@ -109,6 +110,7 @@ namespace trinity::game::dlc
 
         bool usage(Reader& r, Detail& d)
         {
+            constexpr uint32_t BlankString = 0xEAC5E173u;
             const auto variant = r.read<uint8_t>();
             if (variant >= 25 || !r.take(18)) return false;
             number(d, "Use variant", variant);
@@ -126,11 +128,81 @@ namespace trinity::game::dlc
                 }
                 return r.ok && !r.left;
             }
+            if (!conditions && variant == 2)
+            {
+                // Permanent-unlock / drop-grant use arm:
+                //   hasDropSet==1 (12B): u32 dropSetKey, u8 0, u8 kind, u32 strKey, u8 tail
+                //   hasDropSet==0, hasInline==0 (8B): u8 kind, u32 strKey, u8 tail
+                //   hasDropSet==0, hasInline==1 (63B): 55B inline drop entry + u8 kind, u32 strKey, u8 tail
+                const bool hasDropSet = r.flag();
+                if (hasDropSet && r.left == 11)
+                {
+                    const auto dropSetKey = r.read<uint32_t>();
+                    r.take(1);
+                    const auto grantKind = r.read<uint8_t>();
+                    const auto strKey = r.read<uint32_t>();
+                    r.take(1);
+                    if (!r.ok || r.left) return false;
+                    number(d, "Grant kind", grantKind);
+                    link(d, "Grant dropset", "dropsetinfo", dropSetKey);
+                    if (strKey && strKey != BlankString) link(d, "Use icon", "stringinfo", strKey);
+                    return true;
+                }
+                if (!hasDropSet && r.left == 7)
+                {
+                    const bool hasInline = r.flag();
+                    if (!hasInline)
+                    {
+                        const auto grantKind = r.read<uint8_t>();
+                        const auto strKey = r.read<uint32_t>();
+                        r.take(1);
+                        if (!r.ok || r.left) return false;
+                        number(d, "Grant kind", grantKind);
+                        if (strKey && strKey != BlankString) link(d, "Use icon", "stringinfo", strKey);
+                        return true;
+                    }
+                }
+                if (!hasDropSet && r.left == 62)
+                {
+                    const bool hasInline = r.flag();
+                    const auto* entry = hasInline ? r.take(55) : nullptr;
+                    const auto grantKind = r.read<uint8_t>();
+                    const auto strKey = r.read<uint32_t>();
+                    r.take(1);
+                    if (!entry || !r.ok || r.left) return false;
+                    uint32_t targetKey = 0, repeatKey = 0;
+                    uint16_t marker = 0;
+                    std::memcpy(&targetKey, entry + 1, 4);
+                    std::memcpy(&marker, entry + 49, 2);
+                    std::memcpy(&repeatKey, entry + 51, 4);
+                    if (entry[0] == 1 && marker == 0xFFFFu && repeatKey == targetKey)
+                    {
+                        const uint8_t dtype = entry[9];
+                        if (dtype == 0) link(d, "Grant item", "iteminfo", targetKey);
+                        else if (dtype == 4) link(d, "Grant knowledge", "knowledgeinfo", targetKey);
+                        else if (dtype == 13) link(d, "Grant variable", "gameplayvariableinfo", targetKey);
+                    }
+                    number(d, "Grant kind", grantKind);
+                    if (strKey && strKey != BlankString) link(d, "Use icon", "stringinfo", strKey);
+                    return true;
+                }
+                return r.ok;
+            }
             if (!conditions && variant == 8)
             {
                 link(d, "Use skill", "skill", r.read<uint32_t>());
                 r.take(5);
                 return r.ok && !r.left;
+            }
+            if (conditions == 1 && variant == 1 && r.left == 21)
+            {
+                // Observed Inventory_Expansion_1..4 shape: final u16 is slot expansion count.
+                const auto* tail = r.take(21);
+                if (!tail || !r.ok) return false;
+                uint16_t slots = 0;
+                std::memcpy(&slots, tail + 19, 2);
+                if (slots > 0 && slots <= 256) number(d, "Slot expansion", slots);
+                return true;
             }
             return r.ok;
         }
@@ -307,8 +379,14 @@ namespace trinity::game::dlc
             const auto end = value->data() + value->size();
             const auto result = std::from_chars(value->data(), end, order);
             if (result.ec != std::errc{} || result.ptr != end || !order) continue;
-            if (order <= 5 && order < tab) { root = &target; tab = order; }
-            if (order > 5 && order < category) { d.category = target.name; category = order; }
+            if (order <= 5 && order < tab) { root = &target; tab = order; d.tabGroup = ref.target; }
+            if (order > 5 && order < category)
+            {
+                d.category = target.name;
+                d.categoryGroup = ref.target;
+                browse::CategoryLabel(d.categoryLabel, target.name, "iteminfo");
+                category = order;
+            }
         }
         if (root)
         {

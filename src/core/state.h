@@ -58,6 +58,13 @@ namespace trinity
         bool easyParry       = false;
         bool easyEvade       = false;
         bool noBounty        = false;
+        // DLC Ocean, Diving & Ship real-time cheats (player.cpp / teleport.cpp).
+        bool  infBreath      = false; // StatusInfo row 27 (Breath)
+        bool  swimSpeed      = false; // StatusInfo row 16 (SwimSpeedRate)
+        float swimSpeedMult  = 2.5f;  // 1.0x .. 5.0x
+        bool  shipGodMode    = false; // Vehicle HP row 0 + StatusInfo row 84 (Sink)
+        bool  shipSpeed      = false; // StatusInfo rows 54..56 (Ship Speed/Acc/Turn) + vehicle loco
+        float shipSpeedMult  = 2.5f;  // 1.0x .. 5.0x
         bool superGlideCompat = true;  // Auto-bypass stat-commit hook if SuperGlide.asi is present
         bool bypassStatCommit = false; // Manual force-bypass for stat-commit hook
 
@@ -102,6 +109,7 @@ namespace trinity
         // marker has no elevation (sky insertion).
         int          markerTeleportKeyVk  = 0x79;  // VK_F10
         unsigned int markerTeleportPadMask = 0;    // Disabled on pad by default
+        bool         autoGroundLanding    = true;  // Auto-snap onto solid ground (no manual sky altitude needed)
         float        markerFallbackHeight = 1200.0f;
 
         // Menu Navigation bindings (framework.cpp)
@@ -134,9 +142,6 @@ namespace trinity
         // just reaches max / tames in fewer gifts. 1.0x = game behavior.
         bool  trustMult    = false;
         float trustMultVal = 3.0f;
-        // Max Trust (People & Pets): drives every discovered relationship in the
-        // ledger straight to the game's cap (100). Independent of the multiplier.
-        bool  maxTrust     = false;
 
         // Mount & Pet Options (menu.cpp). Controls Pet registration capacity
         // and pet hire limit up to 999 slots.
@@ -185,7 +190,7 @@ namespace trinity
         // and turning the toggle back off restores each row's own original
         // value.
         bool invSlotSize     = false;
-        int  invSlotSizeVal  = 700; // 700 is the engine's safe limit (prevents Error 298648703)
+        int  invSlotSizeVal  = 1460; // 1460 (0x5B4) is the verified PE 4090 engine global cap (0x1470390A8)
         bool invStackSize    = false;
         int  invStackSizeVal = 999999;
 

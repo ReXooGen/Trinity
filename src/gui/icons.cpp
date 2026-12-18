@@ -464,6 +464,43 @@ namespace trinity::ui
         g_ready = false;
     }
 
+    // --- Category glyphs ----------------------------------------------------
+    // Names only. Every entry below is a sprite the game itself ships under
+    // ui/texture/icon and that the inventory's own category rows already use
+    // (see kCatInfoTable in inventory.cpp), so nothing here can rot into a
+    // filename that never existed. Where the game has no art for a concept
+    // (a relation list, an incoming edge) the nearest shipped group is used -
+    // an approximate glyph beats an empty box, and the box is reserved either
+    // way so labels stay aligned.
+    const char* CategorySprite(CategoryIcon c)
+    {
+        switch (c)
+        {
+        case CategoryIcon::Ships:    return "ItemIcon_ItemGroup_Vehicle_Special";
+        case CategoryIcon::Houses:   return "ItemIcon_ItemGroup_seed";
+        case CategoryIcon::Items:    return "ItemIcon_ItemGroup_collection";
+        case CategoryIcon::Equipment:return "ItemIcon_ItemGroup_Equip_Armor_Player_Armor";
+        case CategoryIcon::Quests:   return "ItemIcon_ItemGroup_ETC_Quest_Memory";
+        case CategoryIcon::Regions:  return "ItemIcon_ItemGroup_ETC_TreasureMap";
+        case CategoryIcon::Crew:     return "ItemIcon_ItemGroup_animal";
+        case CategoryIcon::Gauges:   return "ItemIcon_ItemGroup_control";
+        case CategoryIcon::Sources:  return "ItemIcon_ItemGroup_ETC_Document";
+        case CategoryIcon::Tables:   return "ItemIcon_ItemGroup_ETC_Book";
+        case CategoryIcon::Files:    return "ItemIcon_ItemGroup_bag";
+        case CategoryIcon::Links:    return "ItemIcon_ItemGroup_ETC_Key";
+        case CategoryIcon::Incoming: return "ItemIcon_ItemGroup_Equip_Accessory_Ring";
+        case CategoryIcon::None:
+        case CategoryIcon::Count:
+        default:                     return nullptr;
+        }
+    }
+
+    ImU32 RowIconTint(bool selected, bool enabled)
+    {
+        if (!enabled) return IM_COL32(255, 255, 255, 110);
+        return selected ? IM_COL32_WHITE : IM_COL32(255, 255, 255, 196);
+    }
+
     bool IconsReady() { return g_ready; }
 
     ImVec2 IconSize(Icon ic, float height)

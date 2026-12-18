@@ -80,6 +80,12 @@ namespace trinity::game
         static uintptr_t GetMountOwner(int index = 0);
         static int GetTrackedMountCount();
         static bool GetMountDescriptor(int index, MountDescriptor* out);
+        static bool IsTrackedVehicle(uintptr_t actorOrOwner);
+
+        // Live swim state detected directly from engine SwimSpeedRate (row 16)
+        // queries and underwater Breath (row 27) drain evaluations.
+        static bool IsSwimmingActive();
+        static bool WasSwimRateQueriedRecently();
 
         // DEBUG: dump every player-ish character in the manager vector to the
         // console - class tag, vtable, possessor round-trip, vital-chain status

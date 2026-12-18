@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "../game/equipment.h"
+#include "icons.h"
 
 namespace trinity::ui
 {
@@ -24,6 +25,15 @@ namespace trinity::ui
                                 const char* subtitle, const char* desc = nullptr);
     bool OptionItemWithBuff(const char* label, const char* icon, const char* buff,
                             const char* desc = nullptr);
+
+    // Action row whose leading glyph is a CATEGORY rather than one item's art
+    // (see icons.h CategoryIcon): a DLC submenu, "Catalog & Sources", a list of
+    // archive entries. The sprite is the game's own item-group art, so it needs
+    // no atlas slot; when the game ships nothing for the category the row falls
+    // back to the tab's atlas glyph instead of an empty box. The box is always
+    // reserved, so a mixed list stays aligned.
+    bool OptionCategory(const char* label, CategoryIcon category,
+                        const char* desc = nullptr);
 
     // On/off switch. Enter/A/click or Left/Right flips it; the knob animates.
     bool Toggle(const char* label, bool* value, const char* desc = nullptr);
@@ -88,6 +98,11 @@ namespace trinity::ui
     // Submenu with the game's own icon at the left (see OptionItem / icons.h).
     bool SubmenuItem(const char* label, const char* icon, const char* id,
                      const char* desc = nullptr);
+
+    // SubmenuItem's category sibling - same row, same breadcrumb rules, with a
+    // CategoryIcon in place of a per-item sprite.
+    bool SubmenuCategory(const char* label, CategoryIcon category, const char* id,
+                         const char* desc = nullptr);
 
     // Submenu with full equipment slot info for rich side-panel stats and sockets preview.
     bool SubmenuEquipItem(const char* label, const char* icon, const char* id,

@@ -2,6 +2,7 @@
 #include "pak_index.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -174,15 +175,43 @@ namespace trinity::game::pak
         if (!fileName || strpbrk(fileName, "\\/:") || !HaveGameRoot()) return false;
         const std::string_view name(fileName);
         if (name.size() <= 4 || name.substr(name.size() - 4) != ".dds") return false;
-        static const auto root = g_root + L"dlc\\dlc_01\\";
-        static Manifest icons = [] {
-            Manifest m;
-            std::vector<uint8_t> bytes;
-            m.valid = ReadWholeFile(root + L"0012\\0.pamt", bytes) && ParseIndex(bytes, m.index);
-            return m;
+        struct DlcIconSource
+        {
+            std::wstring root;
+            Manifest manifest;
+        };
+        static std::vector<DlcIconSource> sources = [] {
+            std::vector<DlcIconSource> list;
+            const std::wstring dlcBase = g_root + L"dlc\\";
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW((dlcBase + L"dlc_*").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                std::vector<std::wstring> folders;
+                do
+                {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                        folders.emplace_back(fd.cFileName);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+                std::sort(folders.begin(), folders.end());
+                for (const auto& folder : folders)
+                {
+                    DlcIconSource src;
+                    src.root = dlcBase + folder + L"\\";
+                    std::vector<uint8_t> bytes;
+                    src.manifest.valid = ReadWholeFile(src.root + L"0012\\0.pamt", bytes) &&
+                                         ParseIndex(bytes, src.manifest.index);
+                    if (src.manifest.valid) list.push_back(std::move(src));
+                }
+            }
+            return list;
         }();
-        if (!icons.valid) return false;
-        const auto* f = Find(icons, "ui/texture/icon", fileName, true);
-        return f && f->comp <= 2 && Payload(root, 12, *f, out);
+        for (auto& src : sources)
+        {
+            const auto* f = Find(src.manifest, "ui/texture/icon", fileName, true);
+            if (f && f->comp <= 2 && Payload(src.root, 12, *f, out)) return true;
+        }
+        return false;
     }
 }

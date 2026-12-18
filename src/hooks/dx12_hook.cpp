@@ -1014,9 +1014,11 @@ namespace trinity::hooks
 
             if (kbdHit || padHit)
             {
-                const auto res = game::Teleport::TeleportToMarker(st.markerFallbackHeight);
+                const auto res = game::Teleport::TeleportToMarker(st.autoGroundLanding ? -1.0f : st.markerFallbackHeight);
                 switch (res)
                 {
+                case game::Teleport::MarkerStatus::Queued:
+                    break;
                 case game::Teleport::MarkerStatus::Success:
                     ui::Toast("Teleported to destination");
                     break;

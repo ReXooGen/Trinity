@@ -1,5 +1,6 @@
 #include "dlc_ships.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -225,6 +226,29 @@ namespace trinity::game::dlc
             for (unsigned i = 0; i < count; ++i) entries[i].publish(d, i + 1);
             return true;
         }
+        bool readLocalizedToken(const uint8_t* b, size_t size, size_t& pos, uint64_t& tokenOut)
+        {
+            tokenOut = 0;
+            if (pos + 13 > size) return false;
+            const uint8_t kind = b[pos];
+            const uint64_t tok = load<uint64_t>(b + pos + 1);
+            const uint32_t len = load<uint32_t>(b + pos + 9);
+            if (len > 24 || pos + 13 + len > size) return false;
+            if (!tok)
+            {
+                if (kind != 0 || len != 0) return false;
+                pos += 13;
+                return true;
+            }
+            if (!len) return false;
+            const char* begin = reinterpret_cast<const char*>(b + pos + 13);
+            uint64_t parsed = 0;
+            const auto res = std::from_chars(begin, begin + len, parsed);
+            if (res.ec != std::errc{} || res.ptr != begin + len || parsed != tok) return false;
+            tokenOut = tok;
+            pos += 13 + len;
+            return true;
+        }
     }
 
     bool DecodeShip(std::string_view table, const uint8_t* bytes, size_t size, Record& record)
@@ -237,12 +261,38 @@ namespace trinity::game::dlc
         // _vehicleInfo is a serialized u16 at +221. It is independent of the
         // later station list; a missing/unsupported suffix cannot imply zero crew.
         const auto key = load<uint16_t>(bytes + 221);
-        if (!key) return false;
+        const auto staticIdx = load<uint32_t>(bytes + 4);
+        const uint8_t blocked = bytes[8];
         Detail d;
-        const bool crew = stations({bytes, size}, d, key);
-        if (!crew) d.refs.push_back({"Vehicle", "vehicleinfo", key, None, {}});
+        const bool crew = key != 0 && stations({bytes, size}, d, key);
+        if (key && !crew) d.refs.push_back({"Vehicle", "vehicleinfo", key, None, {}});
+
+        // Verified vision-branch offsets across all 7,595 PE4014 CharacterInfo rows:
+        //   marker @ +290 == 2 -> localized name/description at +331
+        //   marker @ +290 == 0 -> localized name/description at +335
+        uint64_t nameToken = 0, descToken = 0;
+        const uint8_t visionMode = bytes[290];
+        size_t locPos = visionMode == 2 ? 331 : (visionMode == 0 ? 335 : size);
+        const bool hasLoc = locPos < size &&
+                            readLocalizedToken(bytes, size, locPos, nameToken) &&
+                            readLocalizedToken(bytes, size, locPos, descToken);
+
+        if (!key && !hasLoc) return false;
+
+        number(d, "Static index", staticIdx);
+        d.fields.push_back({"Blocked", blocked ? "Yes" : "No"});
+        if (hasLoc)
+        {
+            if (nameToken) number(d, "Name token", nameToken);
+            if (descToken) number(d, "Description token", descToken);
+        }
+        if (d.category.empty()) d.category = key ? "Vehicle character" : "Character";
+
         record.detail = std::move(d);
-        if (record.reason.empty()) record.reason = crew ? "Partial: vehicle and station data" : "Partial: vehicle reference only";
+        if (record.reason.empty())
+            record.reason = crew ? "Partial: vehicle and station data"
+                          : key  ? "Partial: character metadata and vehicle reference"
+                                 : "Partial: character identity metadata";
         return true;
     }
 }

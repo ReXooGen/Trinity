@@ -91,7 +91,7 @@ namespace trinity::ui
     // The selected row's description, drawn later in End(). COPIED, not kept
     // as a pointer: callers routinely snprintf every row's desc into one
     // reused stack buffer.
-    extern char    g_selectedDesc[256];
+    extern char    g_selectedDesc[640];
     extern char    g_selectedItemName[128];
     extern char    g_selectedItemIcon[64];
     extern RowKind g_hintKind;

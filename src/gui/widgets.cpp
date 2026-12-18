@@ -45,10 +45,15 @@ namespace trinity::ui
     // the row and draws that game icon in it (a dim placeholder frame when the
     // item has no icon or it failed to load - the space is always reserved so
     // labels in a mixed list stay aligned).
+    //
+    // `fallback` is drawn in that box when the sprite does not resolve - a
+    // category row leads somewhere real even when the game ships no art for
+    // it, so an atlas glyph beats an empty frame. The box is reserved either
+    // way, which is what keeps mixed lists aligned.
     static void FitLabel(char* out, size_t cap, const char* label, float availW);
 
     static RowResult RowBase(const char* label, const char* desc, RowKind kind,
-                             const char* itemIcon = nullptr)
+                             const char* itemIcon = nullptr, Icon fallback = Icon::None)
     {
         MenuState& ms = CurMS();
         const int  i  = g_rowIndex++;
@@ -126,9 +131,28 @@ namespace trinity::ui
                 const float  ih    = (r.mx.y - r.mn.y) - inset * 2.0f;
                 const ImVec2 imn(textX, r.mn.y + inset);
                 const ImVec2 imx(textX + ih, r.mn.y + inset + ih);
-                if (!DrawItemIcon(dl, itemIcon, imn, imx))
-                    dl->AddRect(imn, imx, WithAlpha(theme::TextDim, 0.35f),
-                                2.0f * s, 0, 1.0f * s);
+                // The icon is part of the selection, not a backdrop for it: a
+                // selected row draws its art at full brightness.
+                const ImU32 tint = RowIconTint(r.selected);
+                if (!DrawItemIcon(dl, itemIcon, imn, imx, tint))
+                {
+                    // Atlas glyphs are not square, so center the aspect-fit
+                    // result inside the reserved box. No atlas loaded means no
+                    // glyph, and then the dim frame is the honest fallback.
+                    const ImVec2 gsz = fallback != Icon::None ? IconSize(fallback, ih * 0.86f)
+                                                             : ImVec2(0, 0);
+                    if (gsz.x > 0.0f && gsz.y > 0.0f)
+                    {
+                        const ImVec2 gmn(imn.x + (ih - gsz.x) * 0.5f,
+                                         imn.y + (ih - gsz.y) * 0.5f);
+                        DrawIcon(dl, fallback, gmn, ImVec2(gmn.x + gsz.x, gmn.y + gsz.y), tint);
+                    }
+                    else
+                    {
+                        dl->AddRect(imn, imx, WithAlpha(theme::TextDim, 0.35f),
+                                    2.0f * s, 0, 1.0f * s);
+                    }
+                }
                 textX += ih + 10.0f * s;
             }
 
@@ -316,6 +340,14 @@ namespace trinity::ui
     bool OptionItem(const char* label, const char* icon, const char* desc)
     {
         return RowBase(label, desc, RowKind::Action, icon).activated;
+    }
+
+    bool OptionCategory(const char* label, CategoryIcon category, const char* desc)
+    {
+        // A category always names a sprite, so the box is reserved even when
+        // the pak has no such file; the atlas glyph then stands in for it.
+        return RowBase(label, desc, RowKind::Action, CategorySprite(category),
+                       Icon::TabDlc).activated;
     }
 
     bool OptionItemWithSubtitle(const char* label, const char* name, const char* icon,
@@ -961,9 +993,13 @@ namespace trinity::ui
         return SubmenuItem(label, nullptr, id, desc);
     }
 
-    bool SubmenuItem(const char* label, const char* icon, const char* id, const char* desc)
+    // The submenu row itself, minus where its leading art comes from - shared by
+    // SubmenuItem (a per-item sprite) and SubmenuCategory (a category sprite) so
+    // the chevron, the breadcrumb rule and the push timing exist once.
+    static bool SubmenuRow(const char* label, const char* icon, Icon fallback,
+                           const char* id, const char* desc)
     {
-        RowResult r = RowBase(label, desc, RowKind::Submenu, icon);
+        RowResult r = RowBase(label, desc, RowKind::Submenu, icon, fallback);
         if (r.drawn)
         {
             ImDrawList* dl = DL();
@@ -981,6 +1017,17 @@ namespace trinity::ui
             RequestPush(id, title); // applied in End() so this frame's rows are unaffected
         }
         return r.activated;
+    }
+
+    bool SubmenuItem(const char* label, const char* icon, const char* id, const char* desc)
+    {
+        return SubmenuRow(label, icon, Icon::None, id, desc);
+    }
+
+    bool SubmenuCategory(const char* label, CategoryIcon category, const char* id,
+                         const char* desc)
+    {
+        return SubmenuRow(label, CategorySprite(category), Icon::TabDlc, id, desc);
     }
 
     bool SubmenuEquipItem(const char* label, const char* icon, const char* id,

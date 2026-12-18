@@ -58,6 +58,7 @@ endif()
 add_library(TrinityDlcData STATIC
     src/game/pak_index.cpp
     src/game/dlc_catalog.cpp
+    src/game/dlc_extra.cpp
     src/game/dlc_items.cpp
     src/game/dlc_ships.cpp
     src/game/dlc_quests.cpp
@@ -86,6 +87,7 @@ add_library(Trinity SHARED
     src/game/equipment.cpp
     src/game/equipment_logic.cpp
     src/game/friendly.cpp
+    src/game/dlc_actions.cpp
     ${EXTENDED_SOURCES}
     src/game/pak.cpp
     src/hooks/dx12_hook.cpp
@@ -146,6 +148,8 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     add_dlc_test(TrinityDlcItemsTests tests/dlc_items_tests.cpp)
     add_dlc_test(TrinityDlcCatalogTests tests/dlc_catalog_tests.cpp)
     add_dlc_test(TrinityDlcBrowseTests tests/dlc_browse_tests.cpp)
+    add_dlc_test(TrinityDlcActionsTests tests/dlc_actions_tests.cpp)
+    add_dlc_test(TrinityDlcExtraTests tests/dlc_extra_tests.cpp)
 
     add_executable(TrinityKeybindSettingsTests tests/keybind_settings_tests.cpp src/core/settings.cpp src/core/localization.cpp)
     target_include_directories(TrinityKeybindSettingsTests PRIVATE src)

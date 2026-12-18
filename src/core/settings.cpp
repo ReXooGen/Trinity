@@ -23,7 +23,47 @@ namespace trinity
     // Empty until Load has read the whole file or established a first run.
     // Save must use that same path, even when the ASI moved on update.
     static fs::path g_iniPath;
+    static fs::path g_backupIniPath;
     static bool g_replaceExisting = false;
+    static bool g_restoredFromBackup = false;
+
+    static bool IsInsideTempDir(const fs::path& p)
+    {
+        std::error_code ec;
+        const auto tmp = fs::temp_directory_path(ec);
+        if (ec || tmp.empty()) return false;
+        const auto normP = p.lexically_normal().native();
+        const auto normT = tmp.lexically_normal().native();
+        if (normP.size() < normT.size()) return false;
+        return _wcsnicmp(normP.c_str(), normT.c_str(), normT.size()) == 0;
+    }
+
+    // Per-Windows-user backup outside the game/mod-manager folder so updating or
+    // reinstalling a new build never wipes this user's custom keybinds, while
+    // leaving global defaults and release packages untouched for other users.
+    static fs::path LocalUserBackupPath(const fs::path& modulePath)
+    {
+        if (IsInsideTempDir(modulePath))
+            return {};
+        wchar_t buf[MAX_PATH]{};
+        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+        if (!n || n >= MAX_PATH)
+            return {};
+        return fs::path(buf) / L"Trinity" / L"Trinity.ini";
+    }
+
+    static void MirrorFileToBackup(const fs::path& src, const fs::path& dst)
+    {
+        if (src.empty() || dst.empty()) return;
+        std::error_code ec;
+        fs::create_directories(dst.parent_path(), ec);
+        if (ec) return;
+        const auto tmp = dst.native() + L".tmp";
+        if (!CopyFileW(src.c_str(), tmp.c_str(), FALSE))
+            return;
+        if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING))
+            DeleteFileW(tmp.c_str());
+    }
 
     static fs::path IniPath(const fs::path& module, bool& exists)
     {
@@ -75,7 +115,9 @@ namespace trinity
     void Settings::Load(const wchar_t* modulePath)
     {
         g_iniPath.clear();
+        g_backupIniPath.clear();
         g_replaceExisting = false;
+        g_restoredFromBackup = false;
         if (!modulePath) return;
         const auto path = IniPath(modulePath, g_replaceExisting);
         if (path.empty())
@@ -83,15 +125,27 @@ namespace trinity
             LOG_WARN("Could not locate Trinity.ini - saving disabled for this session.");
             return;
         }
+        g_backupIniPath = LocalUserBackupPath(modulePath);
+
+        fs::path loadPath = path;
         if (!g_replaceExisting)
         {
-            g_iniPath = path;
-            return;
+            std::error_code ec;
+            if (!g_backupIniPath.empty() && fs::exists(g_backupIniPath, ec) && !ec)
+            {
+                loadPath = g_backupIniPath;
+                g_restoredFromBackup = true;
+            }
+            else
+            {
+                g_iniPath = path;
+                return;
+            }
         }
-        FILE* f = _wfopen(path.c_str(), L"r");
+        FILE* f = _wfopen(loadPath.c_str(), L"r");
         if (!f)
         {
-            LOG_WARN("Could not read %ls - saving disabled for this session.", path.c_str());
+            LOG_WARN("Could not read %ls - saving disabled for this session.", loadPath.c_str());
             return;
         }
 
@@ -122,6 +176,7 @@ namespace trinity
             else if (!strcmp(key, "flyDownPadMask"))      validBinds &= ReadBind(val, vals.flyDownPadMask);
             else if (!strcmp(key, "markerTeleportKeyVk")) validBinds &= ReadBind(val, vals.markerTeleportKeyVk);
             else if (!strcmp(key, "markerTeleportPadMask")) validBinds &= ReadBind(val, vals.markerTeleportPadMask);
+            else if (!strcmp(key, "autoGroundLanding"))   vals.autoGroundLanding = atoi(val) != 0;
             else if (!strcmp(key, "markerFallbackHeight")) vals.markerFallbackHeight = strtof(val, nullptr);
             else if (!strcmp(key, "navSelectPadMask"))    validBinds &= ReadBind(val, vals.navSelectPadMask);
             else if (!strcmp(key, "navBackPadMask"))      validBinds &= ReadBind(val, vals.navBackPadMask);
@@ -152,6 +207,12 @@ namespace trinity
             else if (!strcmp(key, "easyParry"))           vals.easyParry           = atoi(val) != 0;
             else if (!strcmp(key, "easyEvade"))           vals.easyEvade           = atoi(val) != 0;
             else if (!strcmp(key, "noBounty"))            vals.noBounty            = atoi(val) != 0;
+            else if (!strcmp(key, "infBreath"))           vals.infBreath           = atoi(val) != 0;
+            else if (!strcmp(key, "swimSpeed"))           vals.swimSpeed           = atoi(val) != 0;
+            else if (!strcmp(key, "swimSpeedMult"))       vals.swimSpeedMult       = strtof(val, nullptr);
+            else if (!strcmp(key, "shipGodMode"))         vals.shipGodMode         = atoi(val) != 0;
+            else if (!strcmp(key, "shipSpeed"))           vals.shipSpeed           = atoi(val) != 0;
+            else if (!strcmp(key, "shipSpeedMult"))       vals.shipSpeedMult       = strtof(val, nullptr);
             else if (!strcmp(key, "superGlideCompat"))    vals.superGlideCompat    = atoi(val) != 0;
             else if (!strcmp(key, "bypassStatCommit"))    vals.bypassStatCommit    = atoi(val) != 0;
             else if (!strcmp(key, "dmgOutMult"))          vals.dmgOutMult          = strtof(val, nullptr);
@@ -167,7 +228,6 @@ namespace trinity
             else if (!strcmp(key, "flightSpeed"))         vals.flightSpeed         = strtof(val, nullptr);
             else if (!strcmp(key, "trustMult"))           vals.trustMult           = atoi(val) != 0;
             else if (!strcmp(key, "trustMultVal"))        vals.trustMultVal        = strtof(val, nullptr);
-            else if (!strcmp(key, "maxTrust"))            vals.maxTrust            = atoi(val) != 0;
             else if (!strcmp(key, "petSlotLimit"))        vals.petSlotLimit        = atoi(val) != 0;
             else if (!strcmp(key, "petSlotLimitVal"))     vals.petSlotLimitVal     = atoi(val);
             else if (!strcmp(key, "invSlotSize"))         vals.invSlotSize         = atoi(val) != 0;
@@ -297,6 +357,7 @@ namespace trinity
         st.flyDownPadMask = vals.flyDownPadMask;
         st.markerTeleportKeyVk = vals.markerTeleportKeyVk;
         st.markerTeleportPadMask = vals.markerTeleportPadMask;
+        st.autoGroundLanding = vals.autoGroundLanding;
         if (vals.markerFallbackHeight >= 50.0f && vals.markerFallbackHeight <= 5000.0f)
             st.markerFallbackHeight = vals.markerFallbackHeight;
 
@@ -320,7 +381,13 @@ namespace trinity
         st.navRightKeyVk      = vals.navRightKeyVk;
 
         if (!st.autoSave)
+        {
+            if (g_restoredFromBackup)
+                LOG_OK("Trinity.ini keybinds restored from local user backup (Auto Save off).");
+            else
+                LOG_OK("Trinity.ini loaded - restored keybinds (Auto Save off).");
             return; // remembered the preference, but features start clean
+        }
 
         // Clamp the floats to the same ranges the menu rows enforce, in case
         // the file was hand-edited.
@@ -334,6 +401,12 @@ namespace trinity
         st.easyParry       = vals.easyParry;
         st.easyEvade       = vals.easyEvade;
         st.noBounty        = vals.noBounty;
+        st.infBreath       = vals.infBreath;
+        st.swimSpeed       = vals.swimSpeed;
+        st.swimSpeedMult   = ClampF(vals.swimSpeedMult, 1.0f, 5.0f);
+        st.shipGodMode     = vals.shipGodMode;
+        st.shipSpeed       = vals.shipSpeed;
+        st.shipSpeedMult   = ClampF(vals.shipSpeedMult, 1.0f, 5.0f);
         st.dmgOutMult    = ClampF(vals.dmgOutMult, 0.0f, 20.0f);
         st.dmgInMult     = ClampF(vals.dmgInMult, 0.0f, 10.0f);
         st.gameSpeed     = vals.gameSpeed;
@@ -347,11 +420,10 @@ namespace trinity
         st.flightSpeed   = ClampF(vals.flightSpeed, 1.0f, 40.0f);
         st.trustMult     = vals.trustMult;
         st.trustMultVal  = ClampF(vals.trustMultVal, 1.0f, 100.0f);
-        st.maxTrust      = vals.maxTrust;
         st.petSlotLimit    = vals.petSlotLimit;
         st.petSlotLimitVal = ClampI(vals.petSlotLimitVal, 30, 999);
         st.invSlotSize     = vals.invSlotSize;
-        st.invSlotSizeVal  = ClampI(vals.invSlotSizeVal, 1, 700); // 240 vanilla / 700 modded cap
+        st.invSlotSizeVal  = ClampI(vals.invSlotSizeVal, 1, 1460); // 1460 (0x5B4) verified engine hard cap
         st.invStackSize    = vals.invStackSize;
         st.invStackSizeVal = ClampI(vals.invStackSizeVal, 1, 999999999);
         st.showFps       = vals.showFps;
@@ -365,12 +437,31 @@ namespace trinity
         loc::SetLanguageByCode(st.languageCode);
         st.languageIndex = loc::GetCurrentLanguageIndex();
 
-        LOG_OK("Trinity.ini loaded - restored feature settings from last session.");
+        if (g_restoredFromBackup)
+            LOG_OK("Trinity.ini restored from local user backup (%ls).", loadPath.c_str());
+        else
+            LOG_OK("Trinity.ini loaded - restored feature settings from last session.");
     }
 
     void Settings::ClaimOwnership()
     {
         g_owner = true;
+        if (g_iniPath.empty() || g_backupIniPath.empty())
+            return;
+        if (g_replaceExisting)
+        {
+            // Keep local user backup synced with the live game-folder Trinity.ini
+            // (including manual edits) so mod updates can never wipe keybinds.
+            MirrorFileToBackup(g_iniPath, g_backupIniPath);
+        }
+        else if (g_restoredFromBackup)
+        {
+            // Restore Trinity.ini back into the game folder when a mod update removed it.
+            MirrorFileToBackup(g_backupIniPath, g_iniPath);
+            std::error_code ec;
+            if (fs::exists(g_iniPath, ec) && !ec)
+                g_replaceExisting = true;
+        }
     }
 
     void Settings::Save()
@@ -403,6 +494,7 @@ namespace trinity
                 "flyDownPadMask=%u\n"
                 "markerTeleportKeyVk=%d\n"
                 "markerTeleportPadMask=%u\n"
+                "autoGroundLanding=%d\n"
                 "markerFallbackHeight=%.3f\n"
                 "navSelectPadMask=%u\n"
                 "navBackPadMask=%u\n"
@@ -433,6 +525,12 @@ namespace trinity
                 "easyParry=%d\n"
                 "easyEvade=%d\n"
                 "noBounty=%d\n"
+                "infBreath=%d\n"
+                "swimSpeed=%d\n"
+                "swimSpeedMult=%.3f\n"
+                "shipGodMode=%d\n"
+                "shipSpeed=%d\n"
+                "shipSpeedMult=%.3f\n"
                 "superGlideCompat=%d\n"
                 "bypassStatCommit=%d\n"
                 "dmgOutMult=%.3f\n"
@@ -448,7 +546,6 @@ namespace trinity
                 "flightSpeed=%.3f\n"
                 "trustMult=%d\n"
                 "trustMultVal=%.3f\n"
-                "maxTrust=%d\n"
                 "petSlotLimit=%d\n"
                 "petSlotLimitVal=%d\n"
                 "invSlotSize=%d\n"
@@ -492,6 +589,7 @@ namespace trinity
                 st.flyDownPadMask,
                 st.markerTeleportKeyVk,
                 st.markerTeleportPadMask,
+                st.autoGroundLanding ? 1 : 0,
                 st.markerFallbackHeight,
                 st.navSelectPadMask,
                 st.navBackPadMask,
@@ -522,6 +620,12 @@ namespace trinity
                 st.easyParry ? 1 : 0,
                 st.easyEvade ? 1 : 0,
                 st.noBounty ? 1 : 0,
+                st.infBreath ? 1 : 0,
+                st.swimSpeed ? 1 : 0,
+                st.swimSpeedMult,
+                st.shipGodMode ? 1 : 0,
+                st.shipSpeed ? 1 : 0,
+                st.shipSpeedMult,
                 st.superGlideCompat ? 1 : 0,
                 st.bypassStatCommit ? 1 : 0,
                 st.dmgOutMult,
@@ -537,7 +641,6 @@ namespace trinity
                 st.flightSpeed,
                 st.trustMult ? 1 : 0,
                 st.trustMultVal,
-                st.maxTrust ? 1 : 0,
                 st.petSlotLimit ? 1 : 0,
                 st.petSlotLimitVal,
                 st.invSlotSize ? 1 : 0,
@@ -593,6 +696,8 @@ namespace trinity
             return;
         }
         g_replaceExisting = true;
+        if (!g_backupIniPath.empty())
+            MirrorFileToBackup(g_iniPath, g_backupIniPath);
     }
 
     void Settings::ResetFeatures()
@@ -612,6 +717,12 @@ namespace trinity
         st.easyParry            = def.easyParry;
         st.easyEvade            = def.easyEvade;
         st.noBounty             = def.noBounty;
+        st.infBreath            = def.infBreath;
+        st.swimSpeed            = def.swimSpeed;
+        st.swimSpeedMult        = def.swimSpeedMult;
+        st.shipGodMode          = def.shipGodMode;
+        st.shipSpeed            = def.shipSpeed;
+        st.shipSpeedMult        = def.shipSpeedMult;
         st.dmgOutMult           = def.dmgOutMult;
         st.dmgInMult            = def.dmgInMult;
         st.gameSpeed            = def.gameSpeed;

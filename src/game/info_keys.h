@@ -246,9 +246,16 @@ namespace trinity::game
             const uintptr_t implementation = Relative(entry, 1, 5);
             if (!Executable(implementation)) return {};
             uint8_t countOp[2]{}, pointerOp[3]{};
-            const uintptr_t count = implementation + 0x24, pointer = implementation + (character ? 0x70 : 0x60);
-            if (!mem::ReadBytes(count, countOp, 2) || countOp[0] != 0x8B || countOp[1] != 0x05 ||
-                !mem::ReadBytes(pointer, pointerOp, 3) || pointerOp[0] != 0x48 || pointerOp[1] != 0x8B || pointerOp[2] != 0x0D) return {};
+            const uintptr_t count = implementation + 0x24;
+            uintptr_t pointer = implementation + (character ? 0x70 : 0x60);
+            if (!mem::ReadBytes(count, countOp, 2) || countOp[0] != 0x8B || countOp[1] != 0x05) return {};
+            if (!mem::ReadBytes(pointer, pointerOp, 3) || pointerOp[0] != 0x48 || pointerOp[1] != 0x8B || pointerOp[2] != 0x0D)
+            {
+                // PE 4090 (TU 2.07.03): Character registry loop places `mov rcx, [rip+ptr]` at +0x60.
+                if (!character) return {};
+                pointer = implementation + 0x60;
+                if (!mem::ReadBytes(pointer, pointerOp, 3) || pointerOp[0] != 0x48 || pointerOp[1] != 0x8B || pointerOp[2] != 0x0D) return {};
+            }
             profile.countGlobal = Relative(count, 2, 6); profile.pointerGlobal = Relative(pointer, 3, 7);
             if (!profile.countGlobal || !profile.pointerGlobal) return {};
             ProfileSearch search{&profile};

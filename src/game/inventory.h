@@ -201,6 +201,33 @@ namespace trinity::game
         // Finds an item typeId by its engine key (e.g. "Abyss_Artifact", "Heavy_Copper_Pack").
         static uint16_t FindTypeIdByKey(const char* key);
 
+        // Read-only live probe for the DLC tab: distinguishes items registered
+        // in the live ItemInfo key maps (lazy/unloaded vs cached in RAM) from
+        // keys absent from the running game table. Never mutates or calls engine loaders.
+        struct LiveItemProbe
+        {
+            uint16_t typeId      = 0;
+            uint32_t actualKey   = 0;
+            bool     registered  = false;
+            bool     cached      = false;
+            bool     canLazyLoad = false;
+            bool     owned       = false;
+        };
+        static LiveItemProbe ProbeLiveItemByKey(const char* key, bool checkOwned = false);
+
+        // Read-only runtime snapshot for the DLC tab overview & diagnostics.
+        struct LiveDlcRuntimeInfo
+        {
+            uint32_t itemTableRows       = 0;
+            uint32_t itemTableCachedRows = 0;
+            uint32_t gvTableRows         = 0;
+            bool     itemTableReady      = false;
+            bool     lazyLoaderReady     = false;
+            bool     locMgrReady         = false;
+            bool     gvTableReady        = false;
+        };
+        static LiveDlcRuntimeInfo GetLiveDlcRuntimeInfo();
+
         // Add a specific item by its engine key (e.g. "Abyss_Artifact", "Heavy_Copper_Pack")
         static bool AddItemByKey(const char* key, int64_t count);
 
@@ -354,6 +381,7 @@ namespace trinity::game
         using RealmState = trinity::game::RealmState;
         static bool SwitchRealm(uint8_t value, RealmState& previous);
         static bool RestoreRealm(const RealmState& previous);
+        static bool HasNotificationContext();
         struct CandidateHolder
         {
             uintptr_t container = 0;

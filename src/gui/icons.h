@@ -25,6 +25,32 @@ namespace trinity::ui
         Count
     };
 
+    // Category glyphs for rows that lead somewhere but are not one item: a
+    // DLC submenu, a table list, an archive entry. Each one names a sprite the
+    // GAME ships in ui/texture/icon - the same item-group art the inventory's
+    // category rows use (see kCatInfoTable / Inventory::CatalogCategoryIcon) -
+    // so it is drawn by DrawItemIcon like any item icon and costs no atlas
+    // space. Where no shipped sprite stands for the category (housing, a
+    // relation list), the nearest verified one is used rather than a name that
+    // might not exist: a miss draws blank, and a blank row is worse than an
+    // approximate glyph.
+    enum class CategoryIcon
+    {
+        None = 0,
+        Ships, Houses, Items, Equipment, Quests, Regions, Crew, Gauges,
+        Sources, Tables, Files, Links, Incoming,
+        Count
+    };
+
+    // Sprite name for `c`, or nullptr for CategoryIcon::None. Never returns an
+    // empty string: every other entry is a name the game's own data uses.
+    const char* CategorySprite(CategoryIcon c);
+
+    // Tint for a row's leading icon. Selected rows draw it at full brightness
+    // so the icon reads as part of the selection rather than sitting behind the
+    // accent bar; unselected and disabled rows are dimmed instead of hidden.
+    ImU32 RowIconTint(bool selected, bool enabled = true);
+
     // Loads atlases and uploads their textures. Call once, right after ImGui's
     // DX12 backend is initialised. `firstSlot` is the first free descriptor in
     // the (shader-visible) SRV heap - ImGui owns slot 0, so pass 1 - and

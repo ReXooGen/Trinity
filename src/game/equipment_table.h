@@ -112,16 +112,56 @@ namespace trinity::game
         if (imageSize < 0x1000 || !InImage(image, imageSize, image, imageSize)) return {};
         const uintptr_t client = Unique(kSig_EquipClientCtor_TU207, image, imageSize);
         const uintptr_t server = Unique(kSig_EquipServerCtor_TU207, image, imageSize);
-        const uintptr_t common = Unique(kSig_EquipCommonCtor_TU207, image, imageSize);
-        if (!client || !server || !common || common - image < 0x12) return {};
+        if (!client || !server) return {};
 
         // Both derived factories must invoke this very common constructor body.
         const uintptr_t clientCtor = Relative(client + 3, 1, 5, image, imageSize);
         const uintptr_t serverCtor = Relative(server + 3, 1, 5, image, imageSize);
         uint8_t opcode = 0;
         if (!clientCtor || clientCtor != serverCtor || !Executable(clientCtor, image, imageSize) ||
-            !mem::Read8(clientCtor, &opcode) || opcode != 0xE9 ||
-            Relative(clientCtor, 1, 5, image, imageSize) != common - 0x12) return {};
+            !mem::Read8(clientCtor, &opcode) || opcode != 0xE9) return {};
+        const uintptr_t commonEntry = Relative(clientCtor, 1, 5, image, imageSize);
+        if (!commonEntry || !Executable(commonEntry, image, imageSize)) return {};
+
+        uintptr_t common = Unique(kSig_EquipCommonCtor_TU207, image, imageSize);
+        if (common)
+        {
+            if (common - image < 0x12 || commonEntry != common - 0x12) return {};
+        }
+        else
+        {
+            // PE 4090 (TU 2.07.03): the packer obfuscates `mov eax, 0xFFFF` into
+            // `mov eax, [rip+const]; xor eax, mask` right before `mov word ptr [rcx+28h], ax`.
+            // Verify the exact 26-byte common body prefix at commonEntry+0x12 AND
+            // prove the decrypted immediate written to [rcx+28h] equals 0xFFFF.
+            const uintptr_t body = commonEntry + 0x12;
+            uint8_t bytes[41]{};
+            static constexpr uint8_t kPrefix[19] = {
+                0x45, 0x31, 0xC9, 0x4C, 0x89, 0x49, 0x08, 0x66, 0x44, 0x89,
+                0x49, 0x10, 0x44, 0x88, 0x49, 0x12, 0x48, 0x8D, 0x05
+            };
+            if (!InImage(body, sizeof(bytes), image, imageSize) ||
+                !mem::ReadBytes(body, bytes, sizeof(bytes)) ||
+                std::memcmp(bytes, kPrefix, sizeof(kPrefix)) != 0 ||
+                bytes[23] != 0x48 || bytes[24] != 0x89 || bytes[25] != 0x01)
+                return {};
+            const bool plainFfff =
+                bytes[26] == 0xB8 && bytes[27] == 0xFF && bytes[28] == 0xFF &&
+                bytes[29] == 0x00 && bytes[30] == 0x00 &&
+                bytes[31] == 0x66 && bytes[32] == 0x89 && bytes[33] == 0x41 && bytes[34] == 0x28;
+            bool obfFfff = false;
+            if (!plainFfff && bytes[26] == 0x8B && bytes[27] == 0x05 && bytes[32] == 0x35 &&
+                bytes[37] == 0x66 && bytes[38] == 0x89 && bytes[39] == 0x41 && bytes[40] == 0x28)
+            {
+                const uintptr_t constAddr = Relative(body + 26, 2, 6, image, imageSize);
+                uint32_t encoded = 0, mask = 0;
+                std::memcpy(&mask, bytes + 33, sizeof(mask));
+                obfFfff = constAddr && InImage(constAddr, sizeof(encoded), image, imageSize) &&
+                          mem::Read32(constAddr, &encoded) && (encoded ^ mask) == 0xFFFFu;
+            }
+            if (!plainFfff && !obfFfff) return {};
+            common = body;
+        }
 
         NativeEquipVtableProfile profile{image, imageSize,
             Relative(client + kOff_EquipClientCtor_TU207_Lea, 3, 7, image, imageSize),

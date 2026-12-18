@@ -1,4 +1,6 @@
 #include "dlc_catalog.h"
+#include "dlc_browse.h"
+#include "dlc_extra.h"
 #include "dlc_items.h"
 #include "dlc_quests.h"
 #include "dlc_ships.h"
@@ -9,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace trinity::game::dlc
 {
@@ -22,12 +25,61 @@ constexpr uint32_t MaxRows = 500000, MaxFiles = 1000000, MaxTables = 4096;
 constexpr uint32_t MaxHeader = 4u << 20, MaxBody = 48u << 20;
 constexpr std::string_view Bin = "gamedata/binarystaticinfo__/bin";
 
+constexpr bool supportedBodyRevision(uint16_t rev)
+{
+    return rev == 4014 || rev == 4090;
+}
+
 Decoder decoder(std::string_view name)
 {
     if (name == "iteminfo" || name == "itemgroupinfo" || name == "itemuseinfo" || name == "stringinfo") return DecodeItem;
     if (name == "characterinfo" || name == "vehicleinfo") return DecodeShip;
     if (name == "regioninfo" || name == "questinfo" || name == "questgroupinfo" || name == "questgaugeinfo") return DecodeQuest;
+    if (name == "houseinfo" || name == "housingobjectinfo" || name == "housingobjectgroupinfo" ||
+        name == "gameplayvariableinfo" || name == "entitlementinfo" || name == "dropsetinfo" ||
+        name == "platformachievementinfo") return DecodeExtra;
     return nullptr;
+}
+
+std::string_view tableAlias(std::string_view name)
+{
+    if (name == "factioninfo") return "faction";
+    if (name == "factionnodeinfo") return "factionnode";
+    return name;
+}
+
+bool isDlcPackageName(std::string_view name)
+{
+    if (name.size() < 5) return false;
+    auto lo = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : c; };
+    if (lo(name[0]) != 'd' || lo(name[1]) != 'l' || lo(name[2]) != 'c' || name[3] != '_') return false;
+    for (size_t i = 4; i < name.size(); ++i)
+    {
+        const char c = name[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool readMetaStringAt(const fs::path& file, size_t lenOffset, std::string& out)
+{
+    out.clear();
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    const auto endPos = in.tellg();
+    if (endPos < 0 || size_t(endPos) < lenOffset + 4 || size_t(endPos) > 4096) return false;
+    in.seekg(std::streamoff(lenOffset), std::ios::beg);
+    uint8_t hdr[4]{};
+    if (!in.read(reinterpret_cast<char*>(hdr), 4)) return false;
+    const uint32_t len = uint32_t(hdr[0]) | (uint32_t(hdr[1]) << 8) | (uint32_t(hdr[2]) << 16) | (uint32_t(hdr[3]) << 24);
+    if (!len || len > 128 || lenOffset + 4 + len > size_t(endPos)) return false;
+    std::string s(len, '\0');
+    if (!in.read(s.data(), len)) return false;
+    for (char c : s) if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7E) return false;
+    out = std::move(s);
+    return true;
 }
 
 uint32_t word(const uint8_t* p, unsigned width = 4)
@@ -82,6 +134,7 @@ struct Source
 struct Chunk
 {
     uint32_t number, source;
+    uint16_t packageIdx = 0;
     pak::ArchiveIndex index;
 };
 
@@ -159,13 +212,15 @@ struct Plan
     Header header;
 };
 
-struct BaseLabels
+struct BaseTable
 {
     std::string_view name;
+    bool keepLabels = false;
     File header, body;
-    bool found = false, paired = false, duplicate = false;
+    bool found = false, paired = false, duplicate = false, parsed = false;
     std::unordered_map<uint64_t, std::string> labels;
-    explicit BaseLabels(std::string_view n) : name(n) {}
+    std::unordered_set<uint64_t> keySet;
+    BaseTable(std::string_view n, bool labelsOn) : name(n), keepLabels(labelsOn) {}
 };
 
 using KeyMap = std::unordered_map<uint64_t, uint32_t>;
@@ -175,10 +230,10 @@ struct Keys
     KeyMap ids;
 };
 
-File metadata(uint32_t chunk, const pak::IndexFile& f)
+File metadata(uint32_t chunk, uint16_t packageIdx, const pak::IndexFile& f)
 {
     File file;
-    file.chunk = chunk; file.paz = f.paz; file.indexOffset = f.indexOffset;
+    file.chunk = chunk; file.packageIdx = packageIdx; file.paz = f.paz; file.indexOffset = f.indexOffset;
     file.offset = f.offset; file.stored = f.stored; file.size = f.size; file.comp = f.comp;
     if (f.comp & 0x30) { file.status = Status::Encrypted; file.reason = "Encrypted"; }
     else if (f.comp != 0 && f.comp != 2) { file.status = Status::Unsupported; file.reason = "Method not read"; }
@@ -189,10 +244,12 @@ File metadata(uint32_t chunk, const pak::IndexFile& f)
 
 struct Loader::State
 {
-    enum class Phase { Retire, Open, Discover, Manifests, Files, Headers, Rows, Base, Resolve, Items, Verify, Done };
+    enum class Phase { Retire, Open, Discover, Manifests, Files, Headers, Rows, Base, Resolve, Items, Icons, Verify, Done };
     std::unique_ptr<State> retired;
     Phase phase = Phase::Open;
-    fs::path root, folder, basePath;
+    fs::path root, dlcRoot, basePath;
+    std::vector<fs::path> packageDirs;
+    uint16_t packageCursor = 0;
     fs::directory_iterator entries;
     uint16_t revision = 0;
     Catalog data, failure;
@@ -203,7 +260,44 @@ struct Loader::State
     std::unordered_map<std::string, uint32_t> pairs;
     std::unordered_map<std::string_view, Keys> keys;
     std::map<fs::path, uint32_t> payloads;
-    BaseLabels base[2]{BaseLabels("categoryinfo"), BaseLabels("equiptypeinfo")};
+    std::vector<BaseTable> base{
+        BaseTable("categoryinfo", true),
+        BaseTable("equiptypeinfo", true),
+        BaseTable("housingobjectgroupinfo", true),
+        BaseTable("gameplayvariableinfo", true),
+        BaseTable("knowledgeinfo", true),
+        BaseTable("skill", true),
+        BaseTable("effectinfo", true),
+        BaseTable("missioninfo", true),
+        BaseTable("stageinfo", true),
+        BaseTable("faction", true),
+        BaseTable("factionnode", true),
+        BaseTable("conditioninfo", true),
+        BaseTable("dropsetinfo", true),
+        BaseTable("iteminfo", true),
+        BaseTable("levelgimmicksceneobjectinfo", true),
+        BaseTable("gimmickinfo", true),
+        BaseTable("gameplaytrigger", true),
+        BaseTable("housingobjectinfo", true),
+        BaseTable("materialmatchinfo", true),
+        BaseTable("uimaptextureinfo", true),
+        BaseTable("itemuseinfo", true),
+        BaseTable("vehicleinfo", true),
+        BaseTable("regioninfo", true),
+        BaseTable("questinfo", true),
+        BaseTable("questgroupinfo", true),
+        BaseTable("questgaugeinfo", true),
+        // Diff-only base key sets (no string allocation per row)
+        BaseTable("itemgroupinfo", false),
+        BaseTable("characterinfo", false),
+        BaseTable("houseinfo", false),
+        BaseTable("entitlementinfo", false),
+        BaseTable("platformachievementinfo", false),
+        BaseTable("buffinfo", false),
+        BaseTable("storeinfo", false),
+        BaseTable("specialmode", false),
+    };
+    std::unordered_map<std::string_view, size_t> baseByName;
     pak::ArchiveIndex baseIndex;
     Header baseHeader;
     uint32_t chunk = 0, file = 0, dir = 0, table = 0, row = 0, ref = 0, verify = 0;
@@ -234,6 +328,7 @@ struct Loader::State
         auto& old = *retired;
         if (!old.data.records.empty()) old.data.records.pop_back();
         else if (!old.data.files.empty()) old.data.files.pop_back();
+        else if (!old.base.empty()) old.base.pop_back();
         else if (!old.keys.empty())
         {
             auto it = old.keys.begin();
@@ -243,25 +338,77 @@ struct Loader::State
         else { retired.reset(); phase = Phase::Open; }
     }
 
+    void openNextPackage()
+    {
+        std::error_code ec;
+        while (packageCursor < packageDirs.size())
+        {
+            const auto& pkgDir = packageDirs[packageCursor];
+            sources.emplace_back(pkgDir, true);
+            if (!sources.back().stamp.valid)
+            {
+                issue("Invalid DLC directory");
+                ++packageCursor;
+                continue;
+            }
+            entries = fs::directory_iterator(pkgDir, ec);
+            if (ec)
+            {
+                issue("DLC enumeration failed");
+                ++packageCursor;
+                continue;
+            }
+            return;
+        }
+        data.manifestCount = uint32_t(chunks.size());
+        if (chunks.empty()) { issue("No numeric DLC manifests found"); phase = Phase::Done; }
+        else phase = Phase::Manifests;
+    }
+
     void discover()
     {
         std::error_code ec;
         if (phase == Phase::Open)
         {
-            if (root.empty() || !fs::exists(folder, ec))
+            if (root.empty() || !fs::exists(dlcRoot, ec))
             { fail(ec ? "DLC folder unreadable" : "DLC folder absent"); return; }
-            sources.emplace_back(folder, true);
+            sources.emplace_back(dlcRoot, true);
             if (!sources.back().stamp.valid) { fail("Invalid DLC directory"); return; }
-            entries = fs::directory_iterator(folder, ec);
+
+            // Discover all dlc_* packages sorted deterministically (dlc_01, dlc_02, ...).
+            fs::directory_iterator rootIt(dlcRoot, ec);
             if (ec) { fail("DLC enumeration failed"); return; }
+            std::vector<fs::path> found;
+            for (; rootIt != fs::directory_iterator{}; rootIt.increment(ec))
+            {
+                if (ec) { issue("Incomplete DLC directory listing"); break; }
+                const auto p = rootIt->path();
+                const auto name = p.filename().u8string();
+                if (!isDlcPackageName(name)) continue;
+                if (fs::is_directory(p, ec) && !ec) found.push_back(p);
+            }
+            std::sort(found.begin(), found.end());
+            if (found.empty()) { fail("DLC folder absent"); return; }
+            if (found.size() > 64) found.resize(64);
+            packageDirs = std::move(found);
+            data.packages.reserve(packageDirs.size());
+            for (const auto& p : packageDirs)
+            {
+                PackageInfo info;
+                info.folder = p.filename().u8string();
+                readMetaStringAt(p / "meta" / "0.paeid", 0, info.appId);
+                readMetaStringAt(p / "meta" / "0.paver", 10, info.version);
+                data.packages.push_back(std::move(info));
+            }
+            packageCursor = 0;
             phase = Phase::Discover;
+            openNextPackage();
             return;
         }
         if (entries == fs::directory_iterator{})
         {
-            data.manifestCount = uint32_t(chunks.size());
-            if (chunks.empty()) { issue("No numeric DLC manifests found"); phase = Phase::Done; }
-            else phase = Phase::Manifests;
+            ++packageCursor;
+            openNextPackage();
             return;
         }
         const auto path = entries->path();
@@ -274,7 +421,7 @@ struct Loader::State
         if (!sources.back().stamp.valid) { issue("Invalid DLC chunk: " + name); return; }
         const auto manifest = path / "0.pamt";
         if (!fs::exists(manifest, ec) && !ec) { issue("Missing PAMT: " + name); return; }
-        chunks.push_back({uint32_t(std::stoul(name)), uint32_t(sources.size()), {}});
+        chunks.push_back({uint32_t(std::stoul(name)), uint32_t(sources.size()), packageCursor, {}});
         sources.emplace_back(manifest);
     }
 
@@ -301,6 +448,7 @@ struct Loader::State
         if (c.index.files.size() > MaxFiles - totalFiles) { fail("DLC file limit exceeded"); return; }
         totalFiles += uint32_t(c.index.files.size());
         ++data.manifests;
+        if (c.packageIdx < data.packages.size()) ++data.packages[c.packageIdx].manifests;
     }
 
     void addStatic(File& f, uint32_t id)
@@ -316,9 +464,10 @@ struct Loader::State
         }
         auto stem = leaf.substr(0, dot);
         for (auto& ch : stem) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-        constexpr std::string_view suffix = ".dlc_01";
-        if (stem.size() > suffix.size() && stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0)
-            stem.resize(stem.size() - suffix.size());
+        // Strip any ".dlc_<id>" suffix (dlc_01, dlc_02, ...)
+        const auto suffixDot = stem.rfind('.');
+        if (suffixDot != stem.npos && isDlcPackageName(std::string_view(stem).substr(suffixDot + 1)))
+            stem.resize(suffixDot);
         if (stem.empty()) { f.reason = "Missing table name"; f.status = Status::Opaque; return; }
         const auto [it, fresh] = pairs.emplace(f.path.substr(0, f.path.size() - ext.size()), uint32_t(plans.size()));
         const auto first = it->second;
@@ -355,7 +504,7 @@ struct Loader::State
             covered = file >= d.firstFile && validDirectory;
         }
         ++file;
-        auto& f = data.files.emplace_back(metadata(c.number, entry));
+        auto& f = data.files.emplace_back(metadata(c.number, c.packageIdx, entry));
         if (!covered || !pak::FileName(index, entry, leaf) || !safePath(leaf) || leaf.find('/') != leaf.npos)
         {
             if (f.status != Status::Encrypted) f.status = Status::Unsupported;
@@ -403,7 +552,7 @@ struct Loader::State
         if (table == plans.size())
         {
             data.records.reserve(totalRows);
-            if (revision != 4014) issue("Body decoders require PE revision 4014");
+            if (!supportedBodyRevision(revision)) issue("Body decoders require PE revision 4014 or 4090");
             table = 0; phase = Phase::Rows; return;
         }
         auto& t = data.tables[table];
@@ -465,8 +614,8 @@ struct Loader::State
             currentKeys = &lookup.ids;
             if (currentKeys->empty()) currentKeys->reserve(lookup.count);
             // Known body formats use only narrow keys, even when a wide value would fit.
-            decode = revision == 4014 && h.acceptedKeyWidth != 8 ? decoder(t.name) : nullptr;
-            if (!decode) t.reason = revision == 4014 ? "Header only" : "Unsupported PE";
+            decode = supportedBodyRevision(revision) && h.acceptedKeyWidth != 8 ? decoder(t.name) : nullptr;
+            if (!decode) t.reason = supportedBodyRevision(revision) ? "Header only" : "Unsupported PE";
             else if (!read(tablePath(), bf, nullptr)) { decode = nullptr; t.reason = "Body unavailable or over limit"; }
             bodyReady = !decode || !bf.comp;
             return;
@@ -510,9 +659,12 @@ struct Loader::State
         if (!reading)
         {
             reading = true;
-            if (revision != 4014 || !keys.count("iteminfo")) { phase = Phase::Resolve; return; }
+            if (!supportedBodyRevision(revision) || data.records.empty()) { phase = Phase::Resolve; return; }
+            baseByName.clear();
+            for (size_t i = 0; i < base.size(); ++i) baseByName[base[i].name] = i;
             sources.emplace_back(path / "0.pamt");
             if (!manifest(uint32_t(sources.size() - 1), baseIndex)) { phase = Phase::Resolve; return; }
+            data.baseDiffReady = true;
         }
         if (dir < baseIndex.directories.size())
         {
@@ -524,26 +676,52 @@ struct Loader::State
             const std::string_view name(leaf);
             const auto dot = name.find('.');
             if (dot == name.npos) return;
-            for (auto& b : base)
-            {
-                if (name.substr(0, dot) != b.name) continue;
-                const auto ext = name.substr(dot);
-                if (ext == ".staticinfoheader") { b.duplicate |= b.found; b.found = true; b.header = metadata(8, f); }
-                if (ext == ".staticinfobody") { b.duplicate |= b.paired; b.paired = true; b.body = metadata(8, f); }
-            }
+            const auto it = baseByName.find(name.substr(0, dot));
+            if (it == baseByName.end()) return;
+            auto& b = base[it->second];
+            const auto ext = name.substr(dot);
+            if (ext == ".staticinfoheader") { b.duplicate |= b.found; b.found = true; b.header = metadata(8, 0, f); }
+            if (ext == ".staticinfobody") { b.duplicate |= b.paired; b.paired = true; b.body = metadata(8, 0, f); }
             return;
         }
-        if (baseSlot == 2) { baseIndex = {}; Bytes{}.swap(raw); phase = Phase::Resolve; return; }
+        if (baseSlot == base.size()) { baseIndex = {}; Bytes{}.swap(raw); row = ref = 0; phase = Phase::Resolve; return; }
         auto& b = base[baseSlot];
-        if (baseHeader.bytes.empty() && (!b.found || !b.paired || b.duplicate || b.body.status != Status::Indexed ||
-            b.header.size > (256u << 10) || !read(path, b.header, &baseHeader.bytes))) { ++baseSlot; return; }
-        if (baseHeader.next(b.body.size)) return;
-        if (baseHeader.successes == 1 && file < baseHeader.rows.size())
+        if (baseHeader.bytes.empty())
         {
-            const auto& entry = baseHeader.rows[file++];
-            const auto [it, unique] = b.labels.try_emplace(entry.key, entry.name);
-            if (!unique) it->second.clear();
-            return;
+            if (!b.found || !b.paired || b.duplicate || b.body.status != Status::Indexed ||
+                b.header.size > MaxHeader || !read(path, b.header, &baseHeader.bytes))
+            {
+                ++baseSlot;
+                return;
+            }
+            if (baseHeader.empty())
+            {
+                b.parsed = true;
+                baseHeader = {};
+                ++baseSlot;
+                return;
+            }
+        }
+        if (baseHeader.next(b.body.size)) return;
+        if (baseHeader.successes == 1)
+        {
+            if (file == 0)
+            {
+                b.parsed = true;
+                b.keySet.reserve(baseHeader.rows.size());
+                if (b.keepLabels) b.labels.reserve(baseHeader.rows.size());
+            }
+            if (file < baseHeader.rows.size())
+            {
+                const auto& entry = baseHeader.rows[file++];
+                b.keySet.insert(entry.key);
+                if (b.keepLabels)
+                {
+                    const auto [it, unique] = b.labels.try_emplace(entry.key, entry.name);
+                    if (!unique) it->second.clear();
+                }
+                return;
+            }
         }
         file = 0;
         baseHeader = {}; ++baseSlot;
@@ -553,10 +731,31 @@ struct Loader::State
     {
         if (row == data.records.size()) { phase = Phase::Items; row = 0; return; }
         auto& r = data.records[row];
+        if (ref == 0 && data.baseDiffReady && r.table < data.tables.size())
+        {
+            const auto& tname = data.tables[r.table].name;
+            const auto bit = baseByName.find(tname);
+            if (bit != baseByName.end())
+            {
+                const auto& bt = base[bit->second];
+                if (bt.parsed)
+                {
+                    if (bt.keySet.count(r.key)) r.origin = Origin::SharedWithBase;
+                    else { r.origin = Origin::NewInDlc; ++data.tables[r.table].newCount; }
+                }
+                else if (!bt.found)
+                {
+                    r.origin = Origin::NewInDlc;
+                    ++data.tables[r.table].newCount;
+                }
+            }
+        }
         if (ref == r.detail.refs.size()) { ref = 0; ++row; return; }
         auto& link = r.detail.refs[ref++];
         if (link.target != None) return; // reverse membership already resolved
-        const auto targetTable = keys.find(link.table);
+        const std::string_view canonicalTable = tableAlias(link.table);
+        auto targetTable = keys.find(link.table);
+        if (targetTable == keys.end() && canonicalTable != link.table) targetTable = keys.find(canonicalTable);
         if (targetTable != keys.end())
         {
             const auto& ids = targetTable->second.ids;
@@ -564,25 +763,49 @@ struct Loader::State
             if (it != ids.end())
             {
                 link.target = it->second;
-                if (link.target == None || link.table != "iteminfo" || link.label != "Member" ||
-                    data.tables[r.table].name != "itemgroupinfo" || keys.at("itemgroupinfo").ids.at(r.key) != row) return;
-                auto& refs = data.records[link.target].detail.refs;
-                unsigned count = 0;
-                for (const auto& old : refs)
+                if (link.target == None) return;
+                const auto& srcTable = data.tables[r.table].name;
+                if (link.table == "iteminfo" && link.label == "Member" &&
+                    srcTable == "itemgroupinfo" && keys.at("itemgroupinfo").ids.at(r.key) == row)
                 {
-                    if (old.label != "Group member of") continue;
-                    if (old.target == row) return;
-                    ++count;
+                    auto& refs = data.records[link.target].detail.refs;
+                    unsigned count = 0;
+                    for (const auto& old : refs)
+                    {
+                        if (old.label != "Group member of") continue;
+                        if (old.target == row) return;
+                        ++count;
+                    }
+                    if (count == 64) { issue("Item group membership limit exceeded"); return; }
+                    refs.push_back({"Group member of", "itemgroupinfo", r.key, row, {}});
                 }
-                if (count == 64) { issue("Item group membership limit exceeded"); return; }
-                refs.push_back({"Group member of", "itemgroupinfo", r.key, row, {}});
+                else if (link.table == "housingobjectinfo" && link.label == "Member" &&
+                         srcTable == "housingobjectgroupinfo" && keys.at("housingobjectgroupinfo").ids.at(r.key) == row)
+                {
+                    auto& targetRec = data.records[link.target];
+                    auto& refs = targetRec.detail.refs;
+                    bool exists = false;
+                    for (const auto& old : refs)
+                        if (old.table == "housingobjectgroupinfo" && old.key == r.key) { exists = true; break; }
+                    if (!exists) refs.push_back({"Housing group", "housingobjectgroupinfo", r.key, row, {}});
+                    if (targetRec.detail.categoryGroup == None)
+                    {
+                        targetRec.detail.categoryGroup = row;
+                        browse::CategoryLabel(targetRec.detail.categoryLabel, r.name, "housingobjectinfo");
+                    }
+                }
                 return;
             }
         }
-        for (const auto& b : base) if (b.name == link.table)
+        auto bit = baseByName.find(canonicalTable);
+        if (bit != baseByName.end())
         {
-            const auto it = b.labels.find(link.key);
-            if (it != b.labels.end()) link.baseName = it->second;
+            const auto& bt = base[bit->second];
+            if (bt.keepLabels)
+            {
+                const auto it = bt.labels.find(link.key);
+                if (it != bt.labels.end()) link.baseName = it->second;
+            }
         }
     }
 
@@ -599,9 +822,21 @@ struct Loader::State
         case Phase::Base: baseLabels(); break;
         case Phase::Resolve: resolve(); break;
         case Phase::Items:
-            if (row == data.records.size()) { phase = Phase::Verify; break; }
-            if (revision == 4014 && data.tables[data.records[row].table].name == "iteminfo")
+            if (row == data.records.size()) { row = 0; phase = Phase::Icons; break; }
+            if (supportedBodyRevision(revision) && data.tables[data.records[row].table].name == "iteminfo")
                 ResolveItemDetails(data.records, data.records[row]);
+            ++row;
+            break;
+        case Phase::Icons:
+            if (row == data.records.size()) { row = 0; phase = Phase::Verify; break; }
+            {
+                // One pass: publish the first resolved sprite on every record, so
+                // row rendering never rescans references.
+                const auto& r = data.records[row];
+                if (r.status == Status::Decoded && r.detail.icon.empty())
+                    if (const char* sprite = browse::IconName(data, r))
+                        data.records[row].detail.icon = sprite;
+            }
             ++row;
             break;
         case Phase::Verify:
@@ -624,7 +859,7 @@ void Loader::Start(const fs::path& gameRoot, uint16_t revision)
     if (old && old->retired) state_->retired = std::move(old->retired);
     else state_->retired = std::move(old);
     state_->root = gameRoot;
-    state_->folder = gameRoot / "dlc" / "dlc_01";
+    state_->dlcRoot = gameRoot / "dlc";
     state_->revision = revision;
     state_->basePath = gameRoot / "0008";
     state_->phase = state_->retired ? State::Phase::Retire : State::Phase::Open;
@@ -660,9 +895,10 @@ unsigned Loader::Progress() const
     case Phase::Files: return 5 + unsigned(35 * s.data.files.size() / (s.totalFiles + 1));
     case Phase::Headers: return 40 + unsigned(10 * s.table / (s.plans.size() + 1));
     case Phase::Rows: return 50 + unsigned(30 * s.data.records.size() / (s.totalRows + 1));
-    case Phase::Base: return 80;
-    case Phase::Resolve: return 81 + 13 * s.row / (s.totalRows + 1);
+    case Phase::Base: return 80 + unsigned(5 * s.baseSlot / (s.base.size() + 1));
+    case Phase::Resolve: return 85 + 9 * s.row / (s.totalRows + 1);
     case Phase::Items: return 94 + 5 * s.row / (s.totalRows + 1);
+    case Phase::Icons: return 99;
     case Phase::Verify: return 99;
     case Phase::Done: return 100;
     default: return 0;

@@ -161,6 +161,7 @@ namespace trinity::game
         constexpr uintptr_t    kOff_MoveComp_MoveOwner       = 0x298; // TU 2.00
         constexpr uintptr_t    kOff_MoveComp_MoveOwner_TU201 = 0x2B8; // TU 2.01
         constexpr uintptr_t    kOff_MoveComp_MoveOwner_TU202 = 0x2C0; // TU 2.02.00 (PE 1.0.0.2944)
+        constexpr uintptr_t    kOff_MoveComp_MoveOwner_TU207 = 0x2D0; // TU 2.07.03 (PE 1.0.0.4090 @ 0x143B84E5A)
 
         std::array<CandidateSlot, kExpected_MarkerMatches> g_markerCandidates{};
         std::atomic<uint64_t> g_markerProtectFlag{0};
@@ -211,11 +212,57 @@ namespace trinity::game
         }
 
         uintptr_t g_markerOriginAddress = 0;
+        uintptr_t g_legacyMarkerOriginGlobal = 0;
+        uintptr_t g_originOffsetGlobal = 0;
+        uintptr_t g_originSectorXGlobal = 0;
+        uintptr_t g_originSectorZGlobal = 0;
+        Vec3      g_resolvedWorldOrigin{ 0.0f, 0.0f, 0.0f };
+        using RaycastWorld_t = bool(__fastcall*)(
+            void* unusedThis, uint32_t layer, uint8_t flag,
+            const float* originWorld, const float* dir, float maxDist,
+            float* outHitDist, float* outNormal, uint8_t* outIsTerrain);
+        RaycastWorld_t g_raycastWorldFn = nullptr;
+        uintptr_t      g_raycastPhysicsWorld = 0;
         uintptr_t g_markerDestinationGlobal = 0;
         int g_markerCachedCandidate = -1;
         bool g_markerReady = false;
         bool g_markerProtectionReady = false;
         std::vector<InlineHook> g_markerHooks;
+
+        enum class AutoGroundPhase
+        {
+            Idle,
+            WaitingForTerrain,
+            GroundSettle,
+            Descending,
+        };
+        struct AutoGroundState
+        {
+            AutoGroundPhase phase = AutoGroundPhase::Idle;
+            float destWorldX = 0.0f;
+            float destWorldZ = 0.0f;
+            float probeY = 0.0f;
+            float settledY = 0.0f;
+            float knownGroundY = 0.0f;
+            bool  hasKnownGroundY = false;
+            ULONGLONG wallStartMs = 0;
+            ULONGLONG activePhaseMs = 0;
+            ULONGLONG phaseBudgetMs = 0;
+            ULONGLONG activeTotalMs = 0;
+            Vec3  lastOrigin{ 0.0f, 0.0f, 0.0f };
+            float lastCurPos[3]{ 0.0f, 0.0f, 0.0f };
+            bool  hasLastCurPos = false;
+            bool  hasMovedDown = false;
+            float minObservedY = 0.0f;
+            int   retries = 0;
+            int   descendFrames = 0;
+            int   groundedFrames = 0;
+            float prevY = 0.0f;
+            bool  hasPrevY = false;
+            bool  pausedLogged = false;
+        };
+        AutoGroundState g_autoGround{};
+        std::atomic<bool> g_cancelAutoGround{ false };
 
         // Native SetDestinationMarker hook (sub_140D63C90)
         using SetDestinationMarker_t = void(__fastcall*)(uintptr_t, const float*);
@@ -232,7 +279,7 @@ namespace trinity::game
 
         void __fastcall hkSetDestinationMarker(uintptr_t controller, const float* coords)
         {
-            if (core::GetGameVersion().revision == 4014)
+            if (core::GetGameVersion().revision == 4014 || core::GetGameVersion().revision == 4090)
             {
                 // This is a generic moving-icon position setter, not a pin event.
                 if (oSetDestinationMarker) oSetDestinationMarker(controller, coords);
@@ -850,6 +897,15 @@ namespace trinity::game
             g_destMarkerClearLogged.store(0, std::memory_order_relaxed);
             g_destMarkerExpectedRet = 0;
             g_markerOriginAddress = 0;
+            g_legacyMarkerOriginGlobal = 0;
+            g_originOffsetGlobal = 0;
+            g_originSectorXGlobal = 0;
+            g_originSectorZGlobal = 0;
+            g_resolvedWorldOrigin = { 0.0f, 0.0f, 0.0f };
+            g_raycastWorldFn = nullptr;
+            g_raycastPhysicsWorld = 0;
+            g_autoGround = {};
+            g_cancelAutoGround.store(false, std::memory_order_relaxed);
 
             for (auto& slot : g_markerCandidates)
             {
@@ -934,13 +990,46 @@ namespace trinity::game
                         origin = cand;
                     }
                 }
-                g_markerOriginAddress = origin;
-                if (g_markerOriginAddress)
+                g_legacyMarkerOriginGlobal = origin;
+                if (g_legacyMarkerOriginGlobal)
                 {
-                    LOG_OK("teleport: marker origin address resolved to 0x%p (%zu votes).",
-                           reinterpret_cast<void*>(g_markerOriginAddress), maxVotes);
+                    LOG_OK("teleport: legacy marker origin address resolved to 0x%p (%zu votes).",
+                           reinterpret_cast<void*>(g_legacyMarkerOriginGlobal), maxVotes);
                 }
             }
+
+            // 3b. Resolve TU 2.07+ authoritative world-origin sector globals (int16 secX/secZ * 1000 + offset).
+            if (core::GetGameVersion().revision >= 4014 && mem::CountMatches(kSig_OriginSector_TU207, 2) == 1)
+            {
+                const uintptr_t secMatch = mem::FindPattern(kSig_OriginSector_TU207);
+                if (secMatch)
+                {
+                    g_originOffsetGlobal  = mem::ResolveRipAt(secMatch + 0x00, 8);
+                    g_originSectorXGlobal = mem::ResolveRipAt(secMatch + 0x18, 7);
+                    g_originSectorZGlobal = mem::ResolveRipAt(secMatch + 0x1F, 8);
+                    LOG_OK("teleport: TU 2.07 origin sector globals resolved (off=0x%p, secX=0x%p, secZ=0x%p).",
+                           reinterpret_cast<void*>(g_originOffsetGlobal),
+                           reinterpret_cast<void*>(g_originSectorXGlobal),
+                           reinterpret_cast<void*>(g_originSectorZGlobal));
+                }
+            }
+
+            // 3c. Resolve TU 2.07+ native world-space physics raycast for instant direct-to-ground landing.
+            if (core::GetGameVersion().revision >= 4014 && mem::CountMatches(kSig_RaycastWorld_TU207, 2) == 1)
+            {
+                const uintptr_t rayFn = mem::FindPattern(kSig_RaycastWorld_TU207);
+                if (rayFn)
+                {
+                    g_raycastWorldFn = reinterpret_cast<RaycastWorld_t>(rayFn);
+                    g_raycastPhysicsWorld = mem::ResolveRipAt(rayFn + kOff_RaycastWorld_PhysicsObjRip, 7);
+                    LOG_OK("teleport: TU 2.07 native ground raycast resolved @ 0x%p (world=0x%p).",
+                           reinterpret_cast<void*>(rayFn),
+                           reinterpret_cast<void*>(g_raycastPhysicsWorld));
+                }
+            }
+            // Point marker origin reads at our continuously synced live world origin
+            // (derived from the player's own transform sector+local vs physics pos, with engine sector fallback).
+            g_markerOriginAddress = reinterpret_cast<uintptr_t>(&g_resolvedWorldOrigin);
 
             // 4. Install candidate inline hooks
             const auto players = mem::FindAllMatches(kSig_MarkerPlayer, 2);
@@ -1014,7 +1103,7 @@ namespace trinity::game
 
         bool FindActiveMarker(Vec3& marker)
         {
-            if (core::GetGameVersion().revision == 4014)
+            if (core::GetGameVersion().revision == 4014 || core::GetGameVersion().revision == 4090)
             {
                 // A cleared/unreadable native waypoint is final: movement and
                 // route captures must never resurrect it as a manual map pin.
@@ -1116,7 +1205,7 @@ namespace trinity::game
 
         bool PendingMapMarkerCurrent()
         {
-            if (core::GetGameVersion().revision != 4014 ||
+            if ((core::GetGameVersion().revision != 4014 && core::GetGameVersion().revision != 4090) ||
                 !g_pendingFromMapMarker.load(std::memory_order_relaxed)) return true;
             Vec3 current{};
             return FindActiveMarker(current) &&
@@ -1845,7 +1934,7 @@ namespace trinity::game
             if (!ReadVec3(vel, v)) return;
 
             // Safe Landing cushion after teleport
-            if (isProtected)
+            if (isProtected && g_autoGround.phase == AutoGroundPhase::Idle)
             {
                 if (v[kIdx_MoveOwner_Up] < -45.0f)
                 {
@@ -1984,18 +2073,23 @@ namespace trinity::game
             const State& st = State::Get();
             const bool isProtected = Teleport::IsProtected();
 
-            if (!st.superRun && !st.freeFlight && !isProtected)
+            if (!st.superRun && !st.freeFlight && !st.shipSpeed && !st.swimSpeed && !isProtected)
             {
                 if (oLocoStep) oLocoStep(comp, pDt);
                 return;
             }
 
             bool isPlayer = false;
+            uintptr_t owner = 0;
             if (comp)
             {
                 const uintptr_t player = g_playerMoveOwner.load(std::memory_order_relaxed);
-                uintptr_t owner = 0;
-                if (ReadPtr(comp + kOff_MoveComp_MoveOwner_TU202, &owner) && owner >= kMinPointer)
+                if (ReadPtr(comp + kOff_MoveComp_MoveOwner_TU207, &owner) && owner >= kMinPointer)
+                {
+                    if (player >= kMinPointer && owner == player)
+                        isPlayer = true;
+                }
+                else if (ReadPtr(comp + kOff_MoveComp_MoveOwner_TU202, &owner) && owner >= kMinPointer)
                 {
                     if (player >= kMinPointer && owner == player)
                         isPlayer = true;
@@ -2039,19 +2133,34 @@ namespace trinity::game
                 }
             }
 
-            // Super Run: scale sub-step delta time (dt) in-place during the call
-            if (isPlayer && st.superRun && !st.freeFlight && st.superRunMult > 1.0f && pDt && !st.menuOpen && !st.textCapture)
+            // Ship / Vehicle Speed Boost: when steering/riding a tracked vehicle
+            // (ship, boat, underwater scooter) scale its locomotion delta cleanly.
+            const bool isShipBoost = (st.shipSpeed && st.shipSpeedMult > 1.0f &&
+                                      owner >= kMinPointer && Player::IsTrackedVehicle(owner));
+            // Fallback swim locomotion boost: if diving/swimming in a state that doesn't query
+            // SwimSpeedRate (row 16), smoothly scale player locomotion dt without affecting land movement.
+            const bool isSwimFallbackBoost = (isPlayer && !st.freeFlight && !st.superRun &&
+                                              st.swimSpeed && st.swimSpeedMult > 1.0f &&
+                                              Player::IsSwimmingActive() && !Player::WasSwimRateQueriedRecently());
+            const float activeMult = isShipBoost
+                ? st.shipSpeedMult
+                : ((isPlayer && st.superRun && !st.freeFlight && st.superRunMult > 1.0f)
+                       ? st.superRunMult
+                       : (isSwimFallbackBoost ? st.swimSpeedMult : 1.0f));
+
+            // Super Run / Ship Speed: scale sub-step delta time (dt) in-place during the call
+            if (activeMult > 1.0f && pDt && !st.menuOpen && !st.textCapture)
             {
                 float origDt0 = 0.0f, origDt1 = 0.0f;
                 if (RawReadFloat(pDt, &origDt0) && origDt0 > 0.0001f && origDt0 < 0.5f)
                 {
                     RawReadFloat(pDt + 1, &origDt1);
-                    float scaledDt0 = origDt0 * st.superRunMult;
+                    float scaledDt0 = origDt0 * activeMult;
                     if (scaledDt0 > 0.25f) scaledDt0 = 0.25f;
                     RawWriteFloat(pDt, scaledDt0);
                     if (origDt1 > 0.0001f && origDt1 < 0.5f)
                     {
-                        float scaledDt1 = origDt1 * st.superRunMult;
+                        float scaledDt1 = origDt1 * activeMult;
                         if (scaledDt1 > 0.25f) scaledDt1 = 0.25f;
                         RawWriteFloat(pDt + 1, scaledDt1);
                     }
@@ -2076,6 +2185,705 @@ namespace trinity::game
             __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
 
+        bool ReadLiveWorldOrigin(const float playerPhysPos[3], Vec3* outOrigin, const char** outTag)
+        {
+            if (!outOrigin) return false;
+
+            // Source 1 (PRIMARY & AUTHORITATIVE on TU 2.07 / PE 4014+/4090):
+            // Engine floating-origin sector globals resolved from kSig_OriginSector_TU207.
+            // Live-verified on PE 4090: updates synchronously with Havok floating-origin
+            // rebasing (unlike clientPawn's transform component which can hold a stale sector).
+            if (g_originSectorXGlobal && g_originSectorZGlobal)
+            {
+                uint16_t rawSecX = 0, rawSecZ = 0;
+                float off[3]{ 0.0f, 0.0f, 0.0f };
+                if (mem::Read16(g_originSectorXGlobal, &rawSecX) &&
+                    mem::Read16(g_originSectorZGlobal, &rawSecZ))
+                {
+                    const int16_t secX = static_cast<int16_t>(rawSecX);
+                    const int16_t secZ = static_cast<int16_t>(rawSecZ);
+                    if (g_originOffsetGlobal) ReadVec3(g_originOffsetGlobal, off);
+                    if (secX >= -100 && secX <= 100 && secZ >= -100 && secZ <= 100 &&
+                        std::isfinite(off[0]) && std::isfinite(off[2]) &&
+                        std::abs(off[0]) < 10000.0f && std::abs(off[2]) < 10000.0f)
+                    {
+                        *outOrigin = {
+                            static_cast<float>(secX) * 1000.0f + off[0],
+                            0.0f,
+                            static_cast<float>(secZ) * 1000.0f + off[2]
+                        };
+                        if (outTag) *outTag = "origin-sector";
+                        return true;
+                    }
+                }
+            }
+
+            // Source 2 (SECONDARY): engine floating-origin Vec3 global (exact match on TU 2.07 & legacy).
+            if (g_legacyMarkerOriginGlobal)
+            {
+                Vec3 legacy{};
+                if (ReadVec3(g_legacyMarkerOriginGlobal, &legacy.x) && FiniteCoordinate(legacy))
+                {
+                    *outOrigin = { legacy.x, 0.0f, legacy.z };
+                    if (outTag) *outTag = "legacy-origin";
+                    return true;
+                }
+            }
+
+            // Source 3 (FALLBACK ONLY): server-realm pawn transform component
+            // (*(possessor + 0xD8)). Never read clientPawn (+0xD0), whose sector
+            // cache can lag behind floating-origin rebasing by multiple sectors.
+            if (playerPhysPos && core::GetGameVersion().revision >= 4014)
+            {
+                const uintptr_t clientOwner = Player::GetControlledOwner();
+                uintptr_t possessor = 0, serverPawn = 0, actor = 0, transformComp = 0;
+                float secLocal[3]{};
+                uint16_t rawSecX = 0, rawSecZ = 0;
+                if (clientOwner >= kMinPointer &&
+                    ReadPtr(clientOwner + kOff_Owner_Possessor, &possessor) && possessor >= kMinPointer &&
+                    ReadPtr(possessor + kOff_Possessor_ServerPawn, &serverPawn) && serverPawn >= kMinPointer &&
+                    ReadPtr(serverPawn + kOff_Owner_Actor, &actor) && actor >= kMinPointer &&
+                    ReadPtr(actor + 0x1A0, &transformComp) && transformComp >= kMinPointer &&
+                    ReadVec3(transformComp + 0xB4, secLocal) &&
+                    mem::Read16(transformComp + 0xC0, &rawSecX) &&
+                    mem::Read16(transformComp + 0xC2, &rawSecZ))
+                {
+                    const int16_t secX = static_cast<int16_t>(rawSecX);
+                    const int16_t secZ = static_cast<int16_t>(rawSecZ);
+                    const Vec3 secVec{ secLocal[0], secLocal[1], secLocal[2] };
+                    if (FiniteCoordinate(secVec) &&
+                        secX >= -100 && secX <= 100 && secZ >= -100 && secZ <= 100 &&
+                        std::abs(secLocal[1] - playerPhysPos[1]) < 150.0f)
+                    {
+                        const float playerGlobalX = static_cast<float>(secX) * 1000.0f + secLocal[0];
+                        const float playerGlobalZ = static_cast<float>(secZ) * 1000.0f + secLocal[2];
+                        const Vec3 cand{ playerGlobalX - playerPhysPos[0], 0.0f, playerGlobalZ - playerPhysPos[2] };
+                        if (FiniteCoordinate(cand))
+                        {
+                            *outOrigin = cand;
+                            if (outTag) *outTag = "server-transform";
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        void UpdateResolvedWorldOrigin(const float playerPhysPos[3])
+        {
+            Vec3 nextOrigin = g_resolvedWorldOrigin;
+            const char* sourceTag = nullptr;
+            if (!ReadLiveWorldOrigin(playerPhysPos, &nextOrigin, &sourceTag))
+                return;
+
+            const bool shifted = (std::abs(nextOrigin.x - g_resolvedWorldOrigin.x) > 50.0f ||
+                                  std::abs(nextOrigin.z - g_resolvedWorldOrigin.z) > 50.0f);
+            g_resolvedWorldOrigin = nextOrigin;
+            static bool s_loggedOnce = false;
+            if (!s_loggedOnce || shifted)
+            {
+                s_loggedOnce = true;
+                const float lx = playerPhysPos ? playerPhysPos[0] : g_posX.load(std::memory_order_relaxed);
+                const float ly = playerPhysPos ? playerPhysPos[1] : g_posY.load(std::memory_order_relaxed);
+                const float lz = playerPhysPos ? playerPhysPos[2] : g_posZ.load(std::memory_order_relaxed);
+                LOG_OK("teleport: world origin synced to (%.2f, %.2f, %.2f) via %s (player local=%.2f, %.2f, %.2f).",
+                       nextOrigin.x, nextOrigin.y, nextOrigin.z, sourceTag ? sourceTag : "unknown",
+                       lx, ly, lz);
+            }
+        }
+
+        // Layer 1 ground-elevation reader: checks WorldMap destination 3D route vector
+        // ([destination + 0x10] = Vec3* data, [destination + 0x18] = uint32 count, verified @ 0x14079D477).
+        bool TryReadDestinationRouteGroundY(float markerWorldX, float markerWorldZ, float* outGroundY)
+        {
+            if (!outGroundY || !g_markerDestinationGlobal) return false;
+            uintptr_t uiState = 0, destination = 0, routeData = 0;
+            uint32_t routeCount = 0;
+            if (!ReadPtr(g_markerDestinationGlobal, &uiState) || uiState < kMinPointer ||
+                !ReadPtr(uiState + 0xA8, &destination) || destination < kMinPointer ||
+                !ReadPtr(destination + 0x10, &routeData) || routeData < kMinPointer ||
+                !Read32(destination + 0x18, &routeCount) || routeCount < 2 || routeCount > 8192)
+                return false;
+
+            const uint32_t checkStart = (routeCount >= 3) ? (routeCount - 3) : 0;
+            float bestDist = 80.0f;
+            float bestY = 0.0f;
+            bool found = false;
+            for (uint32_t idx = routeCount; idx-- > checkStart;)
+            {
+                float pt[3]{};
+                if (!ReadVec3(routeData + static_cast<uintptr_t>(idx) * 12, pt)) continue;
+                if (!std::isfinite(pt[0]) || !std::isfinite(pt[1]) || !std::isfinite(pt[2])) continue;
+                if (std::abs(pt[1]) < 1.0f || pt[1] < -500.0f || pt[1] > 10000.0f) continue;
+                const float dx = pt[0] - markerWorldX;
+                const float dz = pt[2] - markerWorldZ;
+                const float dist = std::sqrt(dx * dx + dz * dz);
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestY = pt[1];
+                    found = true;
+                }
+            }
+            if (found)
+            {
+                *outGroundY = bestY;
+                return true;
+            }
+            return false;
+        }
+
+        // Reads hkStepInfo::m_deltaTime from MoveUpdate's 2nd argument (verified @ 0x1447B4848).
+        bool ReadMoveStepDt(uint64_t stepInfoPtr, float* outDt)
+        {
+            if (!stepInfoPtr || !outDt) return false;
+            float dt = 0.0f;
+            if (!RawReadFloat(reinterpret_cast<const float*>(stepInfoPtr), &dt) || !std::isfinite(dt))
+                return false;
+            *outDt = dt;
+            return true;
+        }
+
+        // Clears hknpCharacterProxy::m_previousVelocity (+0xE0) so MoveUpdate's
+        // unchanged-velocity fast-path (0x1447B48D6) never reuses a stale zero
+        // displacement cached during a paused (dt == 0) World Map frame.
+        void ZeroMoveProxyVelocities(uintptr_t moveOwner)
+        {
+            WriteFloat(moveOwner + kOff_MoveOwner_DesiredVel + 0, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_DesiredVel + 4, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_DesiredVel + 8, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_Velocity + 0, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_Velocity + 4, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_Velocity + 8, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_PrevVel + 0, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_PrevVel + 4, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_PrevVel + 8, 0.0f);
+        }
+
+        // Game-thread only: casts a vertical downward ray through Crimson Desert's native
+        // Havok world query (0x143F05E90) using Query_TerrainWithWater (0x5F) / Query_Terrain (0x56).
+        // Excludes invisible LoadingProxyLodBarrier layers, so hits are guaranteed real ground/water.
+        bool QueryGroundHeightWorld(float worldX, float worldZ, float* outLocalY)
+        {
+            if (!outLocalY || !g_raycastWorldFn || !g_raycastPhysicsWorld)
+                return false;
+
+            uintptr_t physicsVtable = 0;
+            if (!ReadPtr(g_raycastPhysicsWorld, &physicsVtable) || physicsVtable < kMinPointer)
+                return false;
+
+            // Ensure Havok's internal floating-origin global matches our resolved origin so
+            // we never accept a raycast during a 1-frame mid-rebase skew.
+            if (g_legacyMarkerOriginGlobal)
+            {
+                Vec3 physOrigin{};
+                if (ReadVec3(g_legacyMarkerOriginGlobal, &physOrigin.x) && FiniteCoordinate(physOrigin))
+                {
+                    if (std::abs(physOrigin.x - g_resolvedWorldOrigin.x) > 5.0f ||
+                        std::abs(physOrigin.z - g_resolvedWorldOrigin.z) > 5.0f)
+                        return false;
+                }
+            }
+
+            constexpr float kRayStartY = 3000.0f;
+            constexpr float kRayMaxDist = 3600.0f;
+            const float originWorld[3] = { worldX, kRayStartY, worldZ };
+            const float dirDown[3]     = { 0.0f, -1.0f, 0.0f };
+
+            const uint32_t layers[2] = { kQueryLayer_TerrainWithWater, kQueryLayer_Terrain };
+            for (uint32_t layer : layers)
+            {
+                float hitDist = kRayMaxDist;
+                bool hit = false;
+                __try
+                {
+                    hit = g_raycastWorldFn(nullptr, layer, 0, originWorld, dirDown,
+                                           kRayMaxDist, &hitDist, nullptr, nullptr);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                    hit = false;
+                }
+
+                if (hit && std::isfinite(hitDist) && hitDist > 1.0f && hitDist < kRayMaxDist - 1.0f)
+                {
+                    const float groundWorldY = kRayStartY - hitDist;
+                    if (groundWorldY > -400.0f && groundWorldY < 2900.0f)
+                    {
+                        *outLocalY = groundWorldY - g_resolvedWorldOrigin.y;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        void StartAutoGroundLanding(uintptr_t moveOwner, float startX, float startY, float startZ)
+        {
+            UpdateResolvedWorldOrigin(nullptr);
+            const Vec3 curOrigin = g_resolvedWorldOrigin;
+            const float markerWorldX = g_pendingMarkerX.load(std::memory_order_relaxed);
+            const float markerWorldY = g_pendingMarkerY.load(std::memory_order_relaxed);
+            const float markerWorldZ = g_pendingMarkerZ.load(std::memory_order_relaxed);
+
+            const float localDestX = markerWorldX - curOrigin.x;
+            const float localDestZ = markerWorldZ - curOrigin.z;
+
+            const float dx = localDestX - startX;
+            const float dz = localDestZ - startZ;
+            const float distXZ = std::sqrt(dx * dx + dz * dz);
+            const ULONGLONG now = GetTickCount64();
+
+            g_cancelAutoGround.store(false, std::memory_order_relaxed);
+            g_autoGround = {};
+            g_autoGround.destWorldX = markerWorldX;
+            g_autoGround.destWorldZ = markerWorldZ;
+            g_autoGround.wallStartMs = now;
+            g_autoGround.lastOrigin = curOrigin;
+
+            const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
+
+            // FAST PATH (Direct-to-Ground): Query Havok terrain/water right now!
+            // If the destination's collision is already loaded, snap STRAIGHT onto the ground
+            // in 1 frame without ever launching into the sky.
+            float directHitY = 0.0f;
+            if (QueryGroundHeightWorld(markerWorldX, markerWorldZ, &directHitY))
+            {
+                const float landY = directHitY + 0.5f;
+                g_autoGround.phase = AutoGroundPhase::GroundSettle;
+                g_autoGround.settledY = landY;
+                g_autoGround.knownGroundY = directHitY;
+                g_autoGround.hasKnownGroundY = true;
+                g_autoGround.phaseBudgetMs = 200ULL;
+                g_autoGround.lastCurPos[0] = localDestX;
+                g_autoGround.lastCurPos[1] = landY;
+                g_autoGround.lastCurPos[2] = localDestZ;
+                g_autoGround.hasLastCurPos = true;
+
+                const MapMarkerPosition snapPos{ localDestX, landY, localDestZ };
+                ApplyMarkerTeleportDestination(moveOwner, markerPlayer >= kMinPointer ? markerPlayer : 0,
+                                               snapPos, nullptr, &WriteTeleportPosition, &ReadTeleportPosition);
+                ZeroMoveProxyVelocities(moveOwner);
+                Teleport::ActivateProtection(15000);
+                LOG_OK("teleport: direct ground raycast hit Y=%.2f -> snapped straight to ground local=(%.2f, %.2f, %.2f) world=(%.2f, %.2f) [dist=%.0fm].",
+                       directHitY, localDestX, landY, localDestZ, markerWorldX, markerWorldZ, distXZ);
+                return;
+            }
+
+            // STREAMING PATH (distant chunk not loaded yet):
+            // Hold safely while polling QueryGroundHeightWorld every frame; the instant the
+            // destination's real terrain collision streams in, snap directly onto exact hitY.
+            bool hasGroundY = false;
+            float groundY = 0.0f;
+            if (std::abs(markerWorldY) >= 1.0f && markerWorldY > -500.0f && markerWorldY < 10000.0f)
+            {
+                hasGroundY = true;
+                groundY = markerWorldY - curOrigin.y;
+            }
+            else if (TryReadDestinationRouteGroundY(markerWorldX, markerWorldZ, &groundY))
+            {
+                hasGroundY = true;
+                groundY -= curOrigin.y;
+                LOG_OK("teleport: ground elevation Y=%.2f extracted from world-map 3D route.", groundY);
+            }
+
+            float probeY = 0.0f;
+            if (hasGroundY)
+                probeY = groundY + 2.5f;
+            else if (distXZ < 600.0f && startY > 100.0f)
+                probeY = std::clamp(startY + 140.0f, 700.0f, 1300.0f);
+            else
+                probeY = std::clamp(std::max(startY + 150.0f, 1000.0f), 950.0f, 1350.0f);
+
+            // When native raycast is available, wait up to 3.5s active time for real terrain to
+            // stream in so we can snap directly to hitY instead of sky-falling.
+            const ULONGLONG waitBudgetMs = g_raycastWorldFn
+                ? 3500ULL
+                : (hasGroundY ? ((distXZ < 150.0f) ? 100ULL : 450ULL) : ((distXZ < 400.0f) ? 200ULL : 550ULL));
+
+            g_autoGround.phase = AutoGroundPhase::WaitingForTerrain;
+            g_autoGround.probeY = probeY;
+            g_autoGround.knownGroundY = groundY;
+            g_autoGround.hasKnownGroundY = hasGroundY;
+            g_autoGround.phaseBudgetMs = waitBudgetMs;
+            g_autoGround.lastCurPos[0] = localDestX;
+            g_autoGround.lastCurPos[1] = probeY;
+            g_autoGround.lastCurPos[2] = localDestZ;
+            g_autoGround.hasLastCurPos = true;
+            g_autoGround.minObservedY = probeY;
+            g_autoGround.prevY = probeY;
+
+            const MapMarkerPosition snapPos{ localDestX, probeY, localDestZ };
+            ApplyMarkerTeleportDestination(moveOwner, markerPlayer >= kMinPointer ? markerPlayer : 0,
+                                           snapPos, nullptr, &WriteTeleportPosition, &ReadTeleportPosition);
+            ZeroMoveProxyVelocities(moveOwner);
+            Teleport::ActivateProtection(30000);
+            LOG_OK("teleport: waiting for destination terrain collision -> local=(%.2f, %.2f, %.2f) world=(%.2f, %.2f) [raycast=%s, dist=%.0fm].",
+                   localDestX, probeY, localDestZ, markerWorldX, markerWorldZ,
+                   g_raycastWorldFn ? "yes" : "fallback", distXZ);
+        }
+
+        void AutoGroundPreUpdate(uintptr_t moveOwner, uint64_t stepInfoPtr)
+        {
+            if (g_cancelAutoGround.exchange(false, std::memory_order_acq_rel) ||
+                g_pendValid.load(std::memory_order_acquire))
+            {
+                g_autoGround.phase = AutoGroundPhase::Idle;
+                return;
+            }
+            if (g_autoGround.phase == AutoGroundPhase::Idle) return;
+
+            const ULONGLONG now = GetTickCount64();
+            if (State::Get().freeFlight || g_autoGround.activeTotalMs > 18000ULL ||
+                (now - g_autoGround.wallStartMs) > 120000ULL)
+            {
+                g_autoGround.phase = AutoGroundPhase::Idle;
+                return;
+            }
+
+            // Refresh live floating-origin FIRST so localDest tracks any sector rebase
+            // automatically with zero runaway feedback loop.
+            UpdateResolvedWorldOrigin(nullptr);
+            const Vec3 curOrigin = g_resolvedWorldOrigin;
+            const float localDestX = g_autoGround.destWorldX - curOrigin.x;
+            const float localDestZ = g_autoGround.destWorldZ - curOrigin.z;
+
+            float stepDt = 0.0f;
+            const bool haveDt = ReadMoveStepDt(stepInfoPtr, &stepDt);
+            const bool simActive = haveDt ? (stepDt > 0.0001f && stepDt < 0.5f) : true;
+
+            Teleport::ActivateProtection(15000);
+
+            if (simActive)
+            {
+                const float clampedMs = haveDt ? std::clamp(stepDt * 1000.0f, 1.0f, 200.0f) : 16.0f;
+                const ULONGLONG dtMs = static_cast<ULONGLONG>(clampedMs);
+                g_autoGround.activeTotalMs += dtMs;
+                if (g_autoGround.phase == AutoGroundPhase::WaitingForTerrain ||
+                    g_autoGround.phase == AutoGroundPhase::GroundSettle)
+                {
+                    g_autoGround.activePhaseMs += dtMs;
+                }
+                g_autoGround.pausedLogged = false;
+            }
+            else if (!g_autoGround.pausedLogged)
+            {
+                g_autoGround.pausedLogged = true;
+                LOG("teleport: auto-ground waiting for gameplay resume (dt=0, World Map or pause menu open).");
+            }
+
+            float cur[3]{};
+            const bool haveCur = ReadVec3(moveOwner + kOff_MoveOwner_Position, cur);
+            const bool originChanged = (std::abs(curOrigin.x - g_autoGround.lastOrigin.x) > 1.0f ||
+                                        std::abs(curOrigin.z - g_autoGround.lastOrigin.z) > 1.0f);
+            bool rebasePending = false;
+            if (!originChanged && haveCur && g_autoGround.hasLastCurPos)
+            {
+                if (std::abs(cur[0] - g_autoGround.lastCurPos[0]) > 400.0f ||
+                    std::abs(cur[2] - g_autoGround.lastCurPos[2]) > 400.0f)
+                {
+                    rebasePending = true;
+                }
+            }
+
+            if (g_autoGround.phase == AutoGroundPhase::WaitingForTerrain)
+            {
+                // Poll native ground raycast even while World Map is open! The exact instant
+                // destination terrain streams in, snap straight onto the ground surface!
+                float hitY = 0.0f;
+                if (!rebasePending && QueryGroundHeightWorld(g_autoGround.destWorldX, g_autoGround.destWorldZ, &hitY))
+                {
+                    const float landY = hitY + 0.5f;
+                    g_autoGround.phase = AutoGroundPhase::GroundSettle;
+                    g_autoGround.settledY = landY;
+                    g_autoGround.knownGroundY = hitY;
+                    g_autoGround.hasKnownGroundY = true;
+                    g_autoGround.activePhaseMs = 0;
+                    g_autoGround.phaseBudgetMs = 220ULL;
+
+                    const MapMarkerPosition snapPos{ localDestX, landY, localDestZ };
+                    const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
+                    ApplyMarkerTeleportDestination(moveOwner, markerPlayer >= kMinPointer ? markerPlayer : 0,
+                                                   snapPos, nullptr, &WriteTeleportPosition, &ReadTeleportPosition);
+                    ZeroMoveProxyVelocities(moveOwner);
+                    g_autoGround.lastOrigin = curOrigin;
+                    g_autoGround.lastCurPos[0] = snapPos.x;
+                    g_autoGround.lastCurPos[1] = snapPos.y;
+                    g_autoGround.lastCurPos[2] = snapPos.z;
+                    g_autoGround.hasLastCurPos = true;
+                    LOG_OK("teleport: destination terrain streamed (Y=%.2f) -> snapped directly to ground [active=%llums].",
+                           hitY, g_autoGround.activeTotalMs);
+                    return;
+                }
+
+                const MapMarkerPosition holdPos{
+                    (rebasePending && haveCur) ? cur[0] : localDestX,
+                    g_autoGround.probeY,
+                    (rebasePending && haveCur) ? cur[2] : localDestZ
+                };
+                const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
+                ApplyMarkerTeleportDestination(moveOwner, markerPlayer >= kMinPointer ? markerPlayer : 0,
+                                               holdPos, nullptr, &WriteTeleportPosition, &ReadTeleportPosition);
+                ZeroMoveProxyVelocities(moveOwner);
+                g_autoGround.lastOrigin = curOrigin;
+                g_autoGround.lastCurPos[0] = holdPos.x;
+                g_autoGround.lastCurPos[1] = holdPos.y;
+                g_autoGround.lastCurPos[2] = holdPos.z;
+                g_autoGround.hasLastCurPos = true;
+
+                if (simActive && g_autoGround.activePhaseMs >= g_autoGround.phaseBudgetMs)
+                {
+                    g_autoGround.phase = AutoGroundPhase::Descending;
+                    g_autoGround.descendFrames = 0;
+                    g_autoGround.groundedFrames = 0;
+                    g_autoGround.hasPrevY = false;
+                    g_autoGround.hasMovedDown = false;
+                    g_autoGround.minObservedY = g_autoGround.probeY;
+                }
+                return;
+            }
+
+            if (g_autoGround.phase == AutoGroundPhase::GroundSettle)
+            {
+                // Re-query raycast during short settle window so if higher-LOD terrain/rocks
+                // stream in above our feet, we smoothly lift onto the final surface.
+                float freshY = 0.0f;
+                if (!rebasePending && QueryGroundHeightWorld(g_autoGround.destWorldX, g_autoGround.destWorldZ, &freshY))
+                {
+                    const float targetY = freshY + 0.4f;
+                    if (std::abs(targetY - g_autoGround.settledY) > 0.35f)
+                    {
+                        g_autoGround.settledY = targetY;
+                        g_autoGround.knownGroundY = freshY;
+                        if (g_autoGround.activePhaseMs > 80ULL)
+                            g_autoGround.activePhaseMs = 80ULL;
+                    }
+                }
+
+                const MapMarkerPosition settlePos{
+                    (rebasePending && haveCur) ? cur[0] : localDestX,
+                    g_autoGround.settledY,
+                    (rebasePending && haveCur) ? cur[2] : localDestZ
+                };
+                const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
+                ApplyMarkerTeleportDestination(moveOwner, markerPlayer >= kMinPointer ? markerPlayer : 0,
+                                               settlePos, nullptr, &WriteTeleportPosition, &ReadTeleportPosition);
+                ZeroMoveProxyVelocities(moveOwner);
+                g_autoGround.lastOrigin = curOrigin;
+                g_autoGround.lastCurPos[0] = settlePos.x;
+                g_autoGround.lastCurPos[1] = settlePos.y;
+                g_autoGround.lastCurPos[2] = settlePos.z;
+                g_autoGround.hasLastCurPos = true;
+
+                if (simActive && g_autoGround.activePhaseMs >= g_autoGround.phaseBudgetMs)
+                {
+                    g_autoGround.phase = AutoGroundPhase::Idle;
+                    g_markerProtectDeadline.store(now + 2000ULL, std::memory_order_release);
+                    LOG_OK("teleport: auto-ground landing complete at local=(%.2f, %.2f, %.2f) world=(%.2f, %.2f) [raycast, active=%llums].",
+                           settlePos.x, settlePos.y, settlePos.z,
+                           settlePos.x + curOrigin.x, settlePos.z + curOrigin.z,
+                           g_autoGround.activeTotalMs);
+                }
+                return;
+            }
+
+            // AutoGroundPhase::Descending (fallback only if raycast missed / unavailable)
+            if (!simActive)
+            {
+                ZeroMoveProxyVelocities(moveOwner);
+                g_autoGround.lastOrigin = curOrigin;
+                return;
+            }
+
+            // If terrain streams in mid-descent, immediately snap to ground via raycast!
+            float hitY = 0.0f;
+            if (!rebasePending && QueryGroundHeightWorld(g_autoGround.destWorldX, g_autoGround.destWorldZ, &hitY))
+            {
+                const float landY = hitY + 0.5f;
+                g_autoGround.phase = AutoGroundPhase::GroundSettle;
+                g_autoGround.settledY = landY;
+                g_autoGround.knownGroundY = hitY;
+                g_autoGround.hasKnownGroundY = true;
+                g_autoGround.activePhaseMs = 0;
+                g_autoGround.phaseBudgetMs = 200ULL;
+                const MapMarkerPosition snapPos{ localDestX, landY, localDestZ };
+                const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
+                ApplyMarkerTeleportDestination(moveOwner, markerPlayer >= kMinPointer ? markerPlayer : 0,
+                                               snapPos, nullptr, &WriteTeleportPosition, &ReadTeleportPosition);
+                ZeroMoveProxyVelocities(moveOwner);
+                g_autoGround.lastOrigin = curOrigin;
+                return;
+            }
+
+            if (haveCur && !rebasePending)
+            {
+                const float driftX = cur[0] - localDestX;
+                const float driftZ = cur[2] - localDestZ;
+                if (driftX * driftX + driftZ * driftZ > 4.0f)
+                {
+                    const MapMarkerPosition recenter{ localDestX, cur[1], localDestZ };
+                    WriteTeleportPosition(nullptr, moveOwner + kOff_Player_Dest0, recenter);
+                    WriteTeleportPosition(nullptr, moveOwner + kOff_Player_Dest1, recenter);
+                }
+            }
+
+            float sinkSpeed = g_autoGround.hasKnownGroundY ? -24.0f : -180.0f;
+            if (!g_autoGround.hasKnownGroundY && haveDt && stepDt > 0.022f)
+                sinkSpeed = -(4.0f / stepDt);
+
+            WriteFloat(moveOwner + kOff_MoveOwner_DesiredVel + 0, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_DesiredVel + 4, sinkSpeed);
+            WriteFloat(moveOwner + kOff_MoveOwner_DesiredVel + 8, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_PrevVel + 0, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_PrevVel + 4, 0.0f);
+            WriteFloat(moveOwner + kOff_MoveOwner_PrevVel + 8, 0.0f);
+            g_autoGround.lastOrigin = curOrigin;
+        }
+
+        void AutoGroundPostUpdate(uintptr_t moveOwner, uint64_t stepInfoPtr)
+        {
+            if (g_autoGround.phase == AutoGroundPhase::Idle) return;
+            const ULONGLONG now = GetTickCount64();
+
+            UpdateResolvedWorldOrigin(nullptr);
+            const Vec3 curOrigin = g_resolvedWorldOrigin;
+            const float localDestX = g_autoGround.destWorldX - curOrigin.x;
+            const float localDestZ = g_autoGround.destWorldZ - curOrigin.z;
+
+            float stepDt = 0.0f;
+            const bool haveDt = ReadMoveStepDt(stepInfoPtr, &stepDt);
+            const bool simActive = haveDt ? (stepDt > 0.0001f && stepDt < 0.5f) : true;
+
+            float cur[3]{};
+            const bool haveCur = ReadVec3(moveOwner + kOff_MoveOwner_Position, cur);
+            const bool originChanged = (std::abs(curOrigin.x - g_autoGround.lastOrigin.x) > 1.0f ||
+                                        std::abs(curOrigin.z - g_autoGround.lastOrigin.z) > 1.0f);
+            bool rebasePending = false;
+            if (!originChanged && haveCur && g_autoGround.hasLastCurPos)
+            {
+                if (std::abs(cur[0] - g_autoGround.lastCurPos[0]) > 400.0f ||
+                    std::abs(cur[2] - g_autoGround.lastCurPos[2]) > 400.0f)
+                {
+                    rebasePending = true;
+                }
+            }
+
+            if (g_autoGround.phase == AutoGroundPhase::WaitingForTerrain ||
+                g_autoGround.phase == AutoGroundPhase::GroundSettle)
+            {
+                const float holdY = (g_autoGround.phase == AutoGroundPhase::GroundSettle)
+                    ? g_autoGround.settledY
+                    : g_autoGround.probeY;
+                const MapMarkerPosition holdPos{
+                    (rebasePending && haveCur) ? cur[0] : localDestX,
+                    holdY,
+                    (rebasePending && haveCur) ? cur[2] : localDestZ
+                };
+                const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
+                ApplyMarkerTeleportDestination(moveOwner, markerPlayer >= kMinPointer ? markerPlayer : 0,
+                                               holdPos, nullptr, &WriteTeleportPosition, &ReadTeleportPosition);
+                ZeroMoveProxyVelocities(moveOwner);
+                g_autoGround.lastOrigin = curOrigin;
+                g_autoGround.lastCurPos[0] = holdPos.x;
+                g_autoGround.lastCurPos[1] = holdPos.y;
+                g_autoGround.lastCurPos[2] = holdPos.z;
+                g_autoGround.hasLastCurPos = true;
+                return;
+            }
+
+            // Descending fallback: never count frames or declare landing while paused (dt == 0).
+            if (!simActive || !haveCur) return;
+
+            g_autoGround.lastOrigin = curOrigin;
+            g_autoGround.lastCurPos[0] = cur[0];
+            g_autoGround.lastCurPos[1] = cur[1];
+            g_autoGround.lastCurPos[2] = cur[2];
+            g_autoGround.hasLastCurPos = true;
+
+            if (cur[1] < g_autoGround.minObservedY)
+                g_autoGround.minObservedY = cur[1];
+            if (cur[1] < g_autoGround.probeY - 0.5f)
+                g_autoGround.hasMovedDown = true;
+
+            if (g_autoGround.hasMovedDown && Player::IsSwimmingActive())
+            {
+                ZeroMoveProxyVelocities(moveOwner);
+                g_autoGround.phase = AutoGroundPhase::Idle;
+                g_markerProtectDeadline.store(now + 2000ULL, std::memory_order_release);
+                LOG_OK("teleport: auto-ground water landing complete at local=(%.2f, %.2f, %.2f) world=(%.2f, %.2f) [active=%llums].",
+                       cur[0], cur[1], cur[2], cur[0] + curOrigin.x, cur[2] + curOrigin.z,
+                       g_autoGround.activeTotalMs);
+                return;
+            }
+
+            const bool fellThrough = g_autoGround.hasKnownGroundY
+                ? (cur[1] < g_autoGround.knownGroundY - 15.0f)
+                : (cur[1] < -160.0f);
+            if (fellThrough)
+            {
+                const MapMarkerPosition retryPos{ localDestX, g_autoGround.probeY, localDestZ };
+                const uintptr_t markerPlayer = g_markerPlayer.load(std::memory_order_relaxed);
+                ApplyMarkerTeleportDestination(moveOwner, markerPlayer >= kMinPointer ? markerPlayer : 0,
+                                               retryPos, nullptr, &WriteTeleportPosition, &ReadTeleportPosition);
+                ZeroMoveProxyVelocities(moveOwner);
+                if (g_autoGround.retries < 10)
+                {
+                    ++g_autoGround.retries;
+                    g_autoGround.phase = AutoGroundPhase::WaitingForTerrain;
+                    g_autoGround.activePhaseMs = 0;
+                    g_autoGround.phaseBudgetMs = g_raycastWorldFn ? 1500ULL : 600ULL;
+                    g_autoGround.descendFrames = 0;
+                    g_autoGround.groundedFrames = 0;
+                    g_autoGround.hasPrevY = false;
+                    g_autoGround.hasMovedDown = false;
+                    g_autoGround.minObservedY = g_autoGround.probeY;
+                    LOG("teleport: terrain still streaming at world=(%.0f, %.0f), retry %d/10.",
+                        g_autoGround.destWorldX, g_autoGround.destWorldZ, g_autoGround.retries);
+                }
+                else
+                {
+                    g_autoGround.phase = AutoGroundPhase::Idle;
+                    LOG_WARN("teleport: terrain did not finish streaming after 10 retries; holding safe altitude.");
+                }
+                return;
+            }
+
+            ++g_autoGround.descendFrames;
+            const bool movedEnough = g_autoGround.hasMovedDown ||
+                                     (g_autoGround.hasKnownGroundY && cur[1] <= g_autoGround.knownGroundY + 3.0f);
+            if (movedEnough && g_autoGround.hasPrevY && g_autoGround.descendFrames >= 3)
+            {
+                const float dy = std::abs(cur[1] - g_autoGround.prevY);
+                if (dy < 0.05f && cur[1] > -150.0f)
+                {
+                    // Check Havok character-proxy live contact manifold count (+0x20) so a
+                    // chunk-streaming stall in mid-air (0 contacts) cannot falsely trigger landing.
+                    uint32_t manifoldCount = 0;
+                    const bool hasContact = Read32(moveOwner + kOff_MoveOwner_ManifoldCount, &manifoldCount) &&
+                                            manifoldCount > 0 && manifoldCount < 128;
+                    const int requiredFrames = hasContact ? 3 : 18;
+                    if (++g_autoGround.groundedFrames >= requiredFrames)
+                    {
+                        ZeroMoveProxyVelocities(moveOwner);
+                        g_autoGround.phase = AutoGroundPhase::Idle;
+                        g_markerProtectDeadline.store(now + 2000ULL, std::memory_order_release);
+                        LOG_OK("teleport: auto-ground landing complete at local=(%.2f, %.2f, %.2f) world=(%.2f, %.2f) [probe, contacts=%u, active=%llums].",
+                               cur[0], cur[1], cur[2], cur[0] + curOrigin.x, cur[2] + curOrigin.z,
+                               manifoldCount, g_autoGround.activeTotalMs);
+                        return;
+                    }
+                }
+                else
+                {
+                    g_autoGround.groundedFrames = 0;
+                }
+            }
+            g_autoGround.prevY = cur[1];
+            g_autoGround.hasPrevY = true;
+        }
+
         uint64_t __fastcall hkMoveUpdate(uint64_t moveOwner, uint64_t a2, uint64_t a3, uint64_t a4,
                                           uint64_t a5, uint64_t a6, uint64_t a7)
         {
@@ -2094,6 +2902,18 @@ namespace trinity::game
             // Super Run and Free Flight safely scale velocity at moveOwner+0xC0
             // without any risky sub-step detours.
             ApplyRunAndFlight(owner);
+
+            // Keep floating-origin synced before any teleport or auto-ground logic runs.
+            UpdateResolvedWorldOrigin(nullptr);
+
+            // Staged auto-ground-landing pre-step (runs after ApplyRunAndFlight so probe descent isn't clamped).
+            AutoGroundPreUpdate(owner, a2);
+
+            const float preTpX = g_posX.load(std::memory_order_relaxed);
+            const float preTpY = g_posY.load(std::memory_order_relaxed);
+            const float preTpZ = g_posZ.load(std::memory_order_relaxed);
+            const bool hadPendingMapMarker = g_pendingMarkerTp.load(std::memory_order_acquire) &&
+                                             g_pendingFromMapMarker.load(std::memory_order_relaxed);
 
             const uint64_t result = oMoveUpdate(moveOwner, a2, a3, a4, a5, a6, a7);
 
@@ -2154,6 +2974,18 @@ namespace trinity::game
                         g_pendingMarkerTp.store(false, std::memory_order_release);
                     }
                 }
+            }
+
+            // Engage Automatic Ground Landing right after a map-marker teleport succeeds.
+            if (hadPendingMapMarker && !g_pendingMarkerTp.load(std::memory_order_acquire) &&
+                g_markerResult.load(std::memory_order_relaxed) == Teleport::MarkerStatus::Success &&
+                State::Get().autoGroundLanding)
+            {
+                StartAutoGroundLanding(owner, preTpX, preTpY, preTpZ);
+            }
+            else
+            {
+                AutoGroundPostUpdate(owner, a2);
             }
 
             // Per-frame, game-thread driver for the churn-proof player resolve:
@@ -2230,6 +3062,7 @@ namespace trinity::game
                 g_posY.store(pos[1], std::memory_order_relaxed);
                 g_posZ.store(pos[2], std::memory_order_relaxed);
                 g_posValid.store(true, std::memory_order_relaxed);
+                UpdateResolvedWorldOrigin(pos);
             }
             return result;
         }
@@ -2622,11 +3455,10 @@ namespace trinity::game
         }
 
         float my = marker.y;
-        const auto& st = State::Get();
-        if (st.markerFallbackHeight > 0.0f)
-            my = st.markerFallbackHeight;
-        else if (my == 0.0f || std::abs(my) < 1.0f)
-            my = 800.0f;
+        if (std::abs(my) < 1.0f)
+            my = 0.0f;
+        else
+            my -= origin.y;
 
         if (x) *x = marker.x;
         if (y) *y = my;
@@ -2637,7 +3469,7 @@ namespace trinity::game
     void Teleport::ClearMarker()
     {
         const uintptr_t ctrl = g_destMarkerController.load(std::memory_order_acquire);
-        if (core::GetGameVersion().revision != 4014 && ctrl >= kMinPointer)
+        if (core::GetGameVersion().revision != 4014 && core::GetGameVersion().revision != 4090 && ctrl >= kMinPointer)
         {
             Write8(ctrl + kOff_DestMarker_Active, 0);
             Write16(ctrl + 0x1ED, 0x300);
@@ -2691,14 +3523,15 @@ namespace trinity::game
             origin = { 0.0f, 0.0f, 0.0f };
         }
 
+        const bool autoGround = (fallbackHeight < 0.0f);
         const bool usesFallbackHeight = (marker.y == 0.0f || std::abs(marker.y) < 1.0f);
         float height = marker.y;
         const auto& st = State::Get();
-        if (fallbackHeight > 0.0f)
+        if (!autoGround && fallbackHeight > 0.0f)
         {
             height = fallbackHeight;
         }
-        else if (st.markerFallbackHeight > 0.0f)
+        else if (!autoGround && usesFallbackHeight && st.markerFallbackHeight > 0.0f)
         {
             height = st.markerFallbackHeight;
         }
@@ -2763,6 +3596,7 @@ namespace trinity::game
         if (!FiniteCoordinate(destination))
             return false;
 
+        g_cancelAutoGround.store(true, std::memory_order_release);
         g_pendingDestX.store(destination.x, std::memory_order_relaxed);
         g_pendingDestY.store(destination.y, std::memory_order_relaxed);
         g_pendingDestZ.store(destination.z, std::memory_order_relaxed);

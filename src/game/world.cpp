@@ -647,7 +647,7 @@ namespace trinity::game
 
         // Modern forgiveness needs a freshly validated owner/component/faction
         // binding even while enabled across loads. Never invoke it from UI.
-        if (core::GetGameVersion().revision == 4014)
+        if (core::GetGameVersion().revision == 4014 || core::GetGameVersion().revision == 4090)
             Inventory::SetNoBounty(st.noBounty);
         else
         {

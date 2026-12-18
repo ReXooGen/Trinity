@@ -199,9 +199,7 @@ namespace trinity::gui
         changed |= ui::ToggleFloat(LOC("Free Flight"), &st.freeFlight, &st.flightSpeed, 1.0f, 40.0f, 1.0f, 8.0f, "%.0f",
                         LOC("While airborne, hold Caps Lock / RB to rise or Ctrl / Right Trigger to sink. Let go and normal physics resume - jumps and aerial attacks are untouched."));
         changed |= ui::ToggleFloat(LOC("Trust Multiplier"), &st.trustMult, &st.trustMultVal, 1.0f, 25.0f, 0.25f, 3.0f, "%.2fx",
-                        LOC("Scales each trust gain by this amount (10x on a base +5 = +50). Greet or gift someone once so they appear."));
-        changed |= ui::Toggle(LOC("Max Trust (All Relationships)"), &st.maxTrust,
-                        LOC("Drives every discovered relationship straight to the game cap (100). Independent of the multiplier above - turn this off if you want the multiplier's scaled gains to show."));
+                        LOC("Scales trust gains for NPCs and animals/mounts (greet, talk, gift, feed). Example: 10x on +5 = +50; 25x hits max (100) in one interaction."));
 
         if (changed && st.autoSave)
             Settings::Save();
@@ -1582,7 +1580,9 @@ namespace trinity::gui
         if (hasMarker)
         {
             if (my == 0.0f)
-                snprintf(markerBtnLabel, sizeof(markerBtnLabel), "%s: X %.0f  Y (%s)  Z %.0f", LOC("Teleport to Destination"), mx, LOC("Sky"), mz);
+                snprintf(markerBtnLabel, sizeof(markerBtnLabel), "%s: X %.0f  Y (%s)  Z %.0f",
+                         LOC("Teleport to Destination"), mx,
+                         st.autoGroundLanding ? LOC("Auto") : LOC("Sky"), mz);
             else
                 snprintf(markerBtnLabel, sizeof(markerBtnLabel), "%s: X %.0f  Y %.0f  Z %.0f", LOC("Teleport to Destination"), mx, my, mz);
             snprintf(markerBtnDesc, sizeof(markerBtnDesc), "%s (%s: %s).",
@@ -1597,7 +1597,7 @@ namespace trinity::gui
 
         if (ui::Option(markerBtnLabel, markerBtnDesc))
         {
-            const auto res = game::Teleport::TeleportToMarker(st.markerFallbackHeight);
+            const auto res = game::Teleport::TeleportToMarker(st.autoGroundLanding ? -1.0f : st.markerFallbackHeight);
             switch (res)
             {
             case game::Teleport::MarkerStatus::Queued:
@@ -1623,11 +1623,21 @@ namespace trinity::gui
             }
         }
 
-        if (ui::FloatOption(LOC("Sky Arrival Altitude"), &st.markerFallbackHeight, 50.0f, 3000.0f, 25.0f, 550.0f, "%.0f",
-                            LOC("Altitude to teleport to when destination marker does not specify height.")))
+        if (ui::Toggle(LOC("Auto Ground Landing"), &st.autoGroundLanding,
+                       LOC("Snaps onto ground/water via raycast without setting altitude. Limitation: warps over ~1 km briefly hover until distant terrain loads (close Map to finish); roofs, cliffs, or unloaded areas may land high or need a moment to settle.")))
         {
             if (st.autoSave)
                 Settings::Save();
+        }
+
+        if (!st.autoGroundLanding)
+        {
+            if (ui::FloatOption(LOC("Sky Arrival Altitude"), &st.markerFallbackHeight, 50.0f, 3000.0f, 25.0f, 550.0f, "%.0f",
+                                LOC("Altitude to teleport to when destination marker does not specify height.")))
+            {
+                if (st.autoSave)
+                    Settings::Save();
+            }
         }
 
         // Saved Locations (Bookmarks)
@@ -1711,6 +1721,21 @@ namespace trinity::gui
         }
     }
 
+    static bool IsDlcTravelText(const char* s)
+    {
+        if (!s || !s[0]) return false;
+        static constexpr const char* kDlcTravelWords[] = {
+            "ocean", "sea", "island", "isle", "port", "harbor", "harbour", "dock",
+            "ship", "shipyard", "pier", "boat", "sail", "beach", "coast", "bay",
+            "lighthouse", "reef", "atoll", "archipelago", "coral", "diving",
+            "samora", "satyros", "razanui", "howling", "greymane", "camp",
+            "house", "housing", "maritime", "fleet", "shipwreck"
+        };
+        for (const char* w : kDlcTravelWords)
+            if (ContainsNoCase(s, w)) return true;
+        return false;
+    }
+
     static void RenderFastTravelCats()
     {
         ui::Begin();
@@ -1722,6 +1747,13 @@ namespace trinity::gui
                        LOC("Loading - if this persists, load into the world first."));
             ui::End();
             return;
+        }
+
+        if (ui::Submenu(LOC("DLC: Sea, Islands & Camps"), "ftdlc",
+                        LOC("Fast-travel locations for DLC sea, islands, ports, shipyards, houses and camps.")))
+        {
+            s_ftFilter[0] = '\0';
+            ui::ResetMenu("ftdlc");
         }
 
         const size_t n = game::Teleport::CategoryCount();
@@ -1737,6 +1769,74 @@ namespace trinity::gui
                            },
                            [](size_t) -> const char* { return nullptr; },
                            [](size_t i) { game::Teleport::EnsureCategoryNodes(i); });
+
+        ui::End();
+    }
+
+    static void RenderFastTravelDlc()
+    {
+        ui::Begin(LOC("DLC: Sea, Islands & Camps"));
+        ui::ListJump();
+
+        if (!game::Teleport::LoadCatalog())
+        {
+            ui::Option(LOC("Building destination list..."),
+                       LOC("Loading - if this persists, load into the world first."));
+            ui::End();
+            return;
+        }
+
+        ui::Search(s_ftFilter, sizeof(s_ftFilter), LOC("Search DLC sea, island, port, house or camp locations."));
+
+        struct DlcNodeRef { size_t cat; size_t node; const char* catName; const char* label; float x, y, z; };
+        std::vector<DlcNodeRef> matches;
+        const size_t catCount = game::Teleport::CategoryCount();
+        for (size_t c = 0; c < catCount && matches.size() < 300; ++c)
+        {
+            const char* catName = nullptr;
+            size_t count = 0;
+            if (!game::Teleport::GetCategory(c, &catName, &count) || !count) continue;
+            const bool catMatch = IsDlcTravelText(catName);
+            game::Teleport::EnsureCategoryNodes(c);
+            const size_t nCount = game::Teleport::NodeCount(c);
+            for (size_t n = 0; n < nCount && matches.size() < 300; ++n)
+            {
+                const char* label = nullptr;
+                float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+                if (!game::Teleport::GetNode(c, n, &label, &nx, &ny, &nz) || !label || !label[0]) continue;
+                if (!catMatch && !IsDlcTravelText(label)) continue;
+                if (s_ftFilter[0] && !ContainsNoCase(label, s_ftFilter) &&
+                    !(catName && ContainsNoCase(catName, s_ftFilter)))
+                    continue;
+                matches.push_back({ c, n, catName, label, nx, ny, nz });
+            }
+        }
+
+        if (matches.empty())
+        {
+            ui::Option(LOC("No locations"), LOC("No DLC sea, island, port or camp locations match this filter."));
+            ui::End();
+            return;
+        }
+
+        for (const auto& m : matches)
+        {
+            char rowLabel[160];
+            if (m.catName && m.catName[0])
+                snprintf(rowLabel, sizeof(rowLabel), "%s - %s", m.catName, m.label);
+            else
+                snprintf(rowLabel, sizeof(rowLabel), "%s", m.label);
+
+            char desc[160];
+            snprintf(desc, sizeof(desc), "Fast travel to %s at %.0f, %.0f, %.0f.",
+                     m.label, m.x, m.y, m.z);
+
+            if (ui::Option(rowLabel, desc))
+            {
+                if (game::Teleport::TravelToNode(m.cat, m.node))
+                    ui::Toast("Warping to %s", m.label);
+            }
+        }
 
         ui::End();
     }
@@ -2103,15 +2203,14 @@ namespace trinity::gui
 
         bool changed = false;
         if (ui::ToggleInt(LOC("Slot Size"), &st.invSlotSize, &st.invSlotSizeVal,
-                          1, 700, 10, 700,
-                          LOC("Sets every storage's slot count up to 700 safely directly in RAM.")))
+                          1, 1460, 10, 1460,
+                          LOC("Sets every storage's slot count in real time up to 1460 (the game engine's hard cap) without reloading.")))
         {
             changed = true;
-            // Do NOT apply here: the menu renders on the swapchain thread and
-            // the bucket pass may reallocate an engine slot array (game-thread
-            // only). Stamp the TABLE half now - a plain u16 write that the next
-            // save load reads - and let Inventory::Tick apply the buckets on
-            // its very next frame (still realtime: no save reload needed).
+            // Do NOT reallocate slot arrays on the render thread: stamp the
+            // InventoryInfo max-slot limit now and let Inventory::Tick drive
+            // the live client+server buckets on the very next game-thread frame
+            // (realtime update, no save reload required).
             if (st.invSlotSize)
                 game::Inventory::StampSlotTableForLoad(st.invSlotSizeVal);
             game::Inventory::RequestSlotApply();
@@ -3765,6 +3864,7 @@ namespace trinity::gui
         else if (!strcmp(cur, "saved_locs")) RenderSavedLocations();
         else if (!strcmp(cur, "loc_manage")) RenderSavedLocationManage();
         else if (!strcmp(cur, "ftcats"))   RenderFastTravelCats();
+        else if (!strcmp(cur, "ftdlc"))    RenderFastTravelDlc();
         else if (!strcmp(cur, "ftnodes"))  RenderFastTravelNodes();
         else if (!strcmp(cur, "dyeslots"))  RenderDyeSlots();
         else if (!strcmp(cur, "dyeedit"))   RenderDyeEdit();

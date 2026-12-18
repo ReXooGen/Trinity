@@ -3,14 +3,15 @@ param(
     [ValidateSet('Release', 'RelWithDebInfo', 'Debug')]
     [string]$Configuration = 'Release',
     [switch]$WithDLC,
-    [switch]$BuildOnly
+    [switch]$BuildOnly,
+    [switch]$SkipSteamDeploy
 )
 
 $ErrorActionPreference = 'Stop'
 $source = $PSScriptRoot
 # Game title-update tag stamped into package metadata and release names.
 # Bump this when the mod is rebuilt for a new Crimson Desert TU.
-$tuTag = '2.07.01'
+$tuTag = '2.07.03'
 $build = if ($WithDLC) { Join-Path $source 'build-dlc' } else { Join-Path $source 'build-clean' }
 $dlcFlag = if ($WithDLC) { "-DENABLE_EXTENDED_HOOKS=ON" } else { "-DENABLE_EXTENDED_HOOKS=OFF" }
 $variantTag = if ($WithDLC) { "-DLC" } else { "" }
@@ -215,41 +216,43 @@ Copy-Item -Path (Join-Path $pkgDir 'Trinity.asi') -Destination (Join-Path $modFi
 
 # Auto-deploy to Steam game installation folder
 $steamGameDir = "C:\Program Files (x86)\Steam\steamapps\common\Crimson Desert\bin64"
-if (Test-Path -LiteralPath $steamGameDir) {
-    try {
-        Copy-Item -Path (Join-Path $pkgDir 'Trinity.asi') -Destination (Join-Path $steamGameDir 'Trinity.asi') -Force -ErrorAction Stop
-        Write-Host "Auto-deployed to Steam game folder: $steamGameDir"
-    } catch {
-        $targetAsi = Join-Path $steamGameDir 'Trinity.asi'
-        $oldAsi = Join-Path $steamGameDir 'Trinity.asi.old'
-        if (Test-Path -LiteralPath $oldAsi) { Remove-Item -LiteralPath $oldAsi -Force -ErrorAction SilentlyContinue }
+$steamModsDir = "C:\Program Files (x86)\Steam\steamapps\common\Crimson Desert\mods"
+if (-not $SkipSteamDeploy) {
+    if (Test-Path -LiteralPath $steamGameDir) {
         try {
-            Rename-Item -LiteralPath $targetAsi -NewName 'Trinity.asi.old' -Force -ErrorAction Stop
-            Copy-Item -Path (Join-Path $pkgDir 'Trinity.asi') -Destination $targetAsi -Force -ErrorAction Stop
-            Write-Host "Auto-deployed to Steam game folder (via atomic rename): $steamGameDir"
+            Copy-Item -Path (Join-Path $pkgDir 'Trinity.asi') -Destination (Join-Path $steamGameDir 'Trinity.asi') -Force -ErrorAction Stop
+            Write-Host "Auto-deployed to Steam game folder: $steamGameDir"
         } catch {
-            Write-Host "Note: Game may be running in bin64, copy skipped (will apply when game restarts): $_"
+            $targetAsi = Join-Path $steamGameDir 'Trinity.asi'
+            $oldAsi = Join-Path $steamGameDir 'Trinity.asi.old'
+            if (Test-Path -LiteralPath $oldAsi) { Remove-Item -LiteralPath $oldAsi -Force -ErrorAction SilentlyContinue }
+            try {
+                Rename-Item -LiteralPath $targetAsi -NewName 'Trinity.asi.old' -Force -ErrorAction Stop
+                Copy-Item -Path (Join-Path $pkgDir 'Trinity.asi') -Destination $targetAsi -Force -ErrorAction Stop
+                Write-Host "Auto-deployed to Steam game folder (via atomic rename): $steamGameDir"
+            } catch {
+                Write-Host "Note: Game may be running in bin64, copy skipped (will apply when game restarts): $_"
+            }
         }
     }
-}
 
-# Auto-deploy to Steam mods folder (ASI only)
-$steamModsDir = "C:\Program Files (x86)\Steam\steamapps\common\Crimson Desert\mods"
-if (-not (Test-Path -LiteralPath $steamModsDir)) {
-    New-Item -ItemType Directory -Path $steamModsDir -Force | Out-Null
-}
-try {
-    Copy-Item -Path (Join-Path $pkgDir 'Trinity.asi') -Destination (Join-Path $steamModsDir 'Trinity.asi') -Force -ErrorAction Stop
-    Write-Host "Auto-deployed Trinity.asi to Steam mods folder: $steamModsDir"
-} catch {
-    Write-Host "Note: Could not copy to mods folder: $_"
-}
+    # Auto-deploy to Steam mods folder (ASI only)
+    if (-not (Test-Path -LiteralPath $steamModsDir)) {
+        New-Item -ItemType Directory -Path $steamModsDir -Force | Out-Null
+    }
+    try {
+        Copy-Item -Path (Join-Path $pkgDir 'Trinity.asi') -Destination (Join-Path $steamModsDir 'Trinity.asi') -Force -ErrorAction Stop
+        Write-Host "Auto-deployed Trinity.asi to Steam mods folder: $steamModsDir"
+    } catch {
+        Write-Host "Note: Could not copy to mods folder: $_"
+    }
 
-# Update DMM mod directory metadata if present
-$dmmFolders = Get-ChildItem -Path $steamModsDir -Directory -Filter '*Trinity*' -ErrorAction SilentlyContinue
-foreach ($dmmFolder in $dmmFolders) {
-    Copy-Item -Path (Join-Path $pkgDir 'info.json') -Destination (Join-Path $dmmFolder.FullName 'info.json') -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $pkgDir 'modinfo.ini') -Destination (Join-Path $dmmFolder.FullName 'modinfo.ini') -Force -ErrorAction SilentlyContinue
+    # Update DMM mod directory metadata if present
+    $dmmFolders = Get-ChildItem -Path $steamModsDir -Directory -Filter '*Trinity*' -ErrorAction SilentlyContinue
+    foreach ($dmmFolder in $dmmFolders) {
+        Copy-Item -Path (Join-Path $pkgDir 'info.json') -Destination (Join-Path $dmmFolder.FullName 'info.json') -Force -ErrorAction SilentlyContinue
+        Copy-Item -Path (Join-Path $pkgDir 'modinfo.ini') -Destination (Join-Path $dmmFolder.FullName 'modinfo.ini') -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Copy and deploy all discovered translation files (*.ini)
@@ -260,7 +263,7 @@ Get-ChildItem -Path $sourceLangDir -Filter 'Trinity_*.ini' -File -ErrorAction Si
     Copy-Item -Path $_.FullName -Destination (Join-Path $variantLangDir $_.Name) -Force
     Copy-Item -Path $_.FullName -Destination (Join-Path $modFilesDir $_.Name) -Force
     Copy-Item -Path $_.FullName -Destination (Join-Path $modFilesLangDir $_.Name) -Force
-    if (Test-Path -LiteralPath $steamGameDir) {
+    if (-not $SkipSteamDeploy -and (Test-Path -LiteralPath $steamGameDir)) {
         Copy-Item -Path $_.FullName -Destination (Join-Path $steamGameDir $_.Name) -Force -ErrorAction SilentlyContinue
         $bin64Lang1 = Join-Path $steamGameDir 'Languages'
         $bin64Lang2 = Join-Path $steamGameDir 'languages'
@@ -269,7 +272,7 @@ Get-ChildItem -Path $sourceLangDir -Filter 'Trinity_*.ini' -File -ErrorAction Si
         Copy-Item -Path $_.FullName -Destination (Join-Path $bin64Lang1 $_.Name) -Force -ErrorAction SilentlyContinue
         Copy-Item -Path $_.FullName -Destination (Join-Path $bin64Lang2 $_.Name) -Force -ErrorAction SilentlyContinue
     }
-    if (Test-Path -LiteralPath $steamModsDir) {
+    if (-not $SkipSteamDeploy -and (Test-Path -LiteralPath $steamModsDir)) {
         Copy-Item -Path $_.FullName -Destination (Join-Path $steamModsDir $_.Name) -Force -ErrorAction SilentlyContinue
         $modsLang1 = Join-Path $steamModsDir 'Languages'
         $modsLang2 = Join-Path $steamModsDir 'languages'
